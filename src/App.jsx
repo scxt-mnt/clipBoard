@@ -20,13 +20,13 @@ export default function App(){
  const [me,setMe]=useState(null),[data,setData]=useState({clips:[],team:[]}),[view,setView]=useState('home'),[cur,setCur]=useState(null),[msg,setMsg]=useState('');
  const [tab,setTab]=useState(''),[month,setMonth]=useState(new Date()),[day,setDay]=useState(''),[camp,setCamp]=useState(''),[q,setQ]=useState(''),[revise,setRevise]=useState(false),[sure,setSure]=useState(false),[here,setHere]=useState({}),presence=useRef(null);
  const [ready,setReady]=useState(false),[err,setErr]=useState(''),[busy,setBusy]=useState(false);
- const {clips,team,campaigns=[]}=data;
+ const {clips,team,campaigns=[]}=data,tid=team.find(t=>t.id===me)?.team_id;
  useEffect(()=>{if(!sb)return;sb.auth.getSession().then(r=>setMe(r.data.session?.user.id||''));
   const {data:a}=sb.auth.onAuthStateChange((_,s)=>setMe(s?.user.id||''));return()=>a.subscription.unsubscribe()},[]);
  async function enter(code){
-  const {error}=await sb.rpc('enter',{c:code||null});
+  const {error}=code?await sb.rpc('join_team',{c:code}):{};
   if(error)setMsg(error.message);
-  if(!error||error.message.includes('Invite'))try{localStorage.removeItem('invite')}catch{}
+  if(!error||/Invite|already/.test(error.message))try{localStorage.removeItem('invite')}catch{}
  }
  async function load(){
   const [p,c]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)')]);
@@ -45,8 +45,8 @@ export default function App(){
   const poll=setInterval(load,60000);addEventListener('online',later);document.addEventListener('visibilitychange',later);
   return()=>{sb.removeChannel(ch);clearInterval(poll);clearTimeout(t);removeEventListener('online',later);document.removeEventListener('visibilitychange',later)}},[me]);
 
- useEffect(()=>{if(!me)return;const ch=sb.channel('here',{config:{presence:{key:me}}});presence.current=ch;
-  ch.on('presence',{event:'sync'},()=>setHere({...ch.presenceState()})).subscribe(s=>s==='SUBSCRIBED'&&ch.track({clip:null}));return()=>{presence.current=null;sb.removeChannel(ch)}},[me]);
+ useEffect(()=>{if(!me||!tid)return;const ch=sb.channel('here:'+tid,{config:{presence:{key:me}}});presence.current=ch;
+  ch.on('presence',{event:'sync'},()=>setHere({...ch.presenceState()})).subscribe(s=>s==='SUBSCRIBED'&&ch.track({clip:null}));return()=>{presence.current=null;sb.removeChannel(ch)}},[me,tid]);
  useEffect(()=>{presence.current?.track({clip:view==='clip'?cur:null})},[view,cur]);
 
  if(!sb)return <main>Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, then rebuild.</main>;
@@ -56,13 +56,11 @@ export default function App(){
  const user=team.find(t=>t.id===me);
  const signOut=async()=>{try{localStorage.removeItem('cb:'+me)}catch{}await sb.auth.signOut({scope:'local'});setView('home')};
  if(!user&&!ready)return <main className="gate">{err?<><h1>Can’t reach your workspace</h1><p role="alert">{err}</p><button className="pri" onClick={load}>Try again</button><button onClick={signOut}>Use another account</button></>:<p>Loading your workspace…</p>}</main>;
- if(!user){const pick=async r=>{setBusy(true);setMsg('');const {data:d,error}=await sb.rpc('choose_role',{r});
-   if(error)setMsg('Couldn’t set up your account: '+error.message);else{if(d==='pending')setMsg('Request sent. The owner needs to approve you in Team.');await load()}setBusy(false)};
-  return <main className="gate"><h1>Set up your account</h1><p className="mut">The first owner gets in right away. The owner approves everyone else.</p>
-  <button className="role" disabled={busy} onClick={()=>pick('owner')}><b>I’m the owner</b><span>Add clips, assign editors, approve and publish</span></button>
-  <button className="role" disabled={busy} onClick={()=>pick('editor')}><b>I’m an editor</b><span>Edit your assigned clips and send them for review</span></button>
-  <form className="card" onSubmit={async e=>{const {code}=formData(e);await enter(code);await load()}}><Field label="Have an invite code?" name="code" required/><button className="pri">Join with code</button></form>
-  <div className="row"><button onClick={load}>Check again</button><button onClick={signOut}>Use another account</button></div>{toast}</main>}
+ if(!user){const setup=async(fn,args)=>{setBusy(true);setMsg('');const {error}=await sb.rpc(fn,args);if(error)setMsg('That didn’t work: '+error.message);else await load();setBusy(false)};
+  return <main className="gate"><h1>Set up your team</h1><p className="mut">Create a new team, or join one with an invite code.</p>
+  <form className="card" onSubmit={e=>{const {name}=formData(e);setup('create_team',{team_name:name})}}><Field label="Team name" name="name" required maxLength={60} pattern=".*\S.*"/><button className="pri" disabled={busy}>Create team</button></form>
+  <form className="card" onSubmit={e=>{const {code}=formData(e);setup('join_team',{c:code})}}><Field label="Invite code" name="code" required/><button disabled={busy}>Join team</button></form>
+  <button onClick={signOut}>Use another account</button>{toast}</main>}
  const owner=user.role==='owner',mine=clips.filter(c=>owner||c.editor===me),name=id=>team.find(t=>t.id===id)?.name||'Unassigned';
 
  async function run(query){
