@@ -2,6 +2,9 @@ import {useEffect,useState,useRef} from 'react';
 import {sb} from './supabase';
 import Campaign from './Campaign';
 import Assistant from './Assistant';
+import Invite from './Invite';
+// Keep an invite from the link while Google sign-in redirects away and back.
+try{const i=new URLSearchParams(location.search).get('invite');if(i)localStorage.setItem('invite',i)}catch{}
 const S=['Idea','Selected','Editing','Ready for review','Revision','Approved','Scheduled','Published'];
 const NEXT=['Owner: select it','Editor: start editing','Editor: send for review','Owner: review the edit','Editor: apply revision','Owner: add headline and captions, then schedule','Owner: publish it','Done'];
 const CHECK={Content:['Interesting moment selected','Dialogue/context verified','Opening is engaging','Clip has a coherent ending'],'Editing (editor)':['Unnecessary pauses removed','Jump cuts applied where needed','Slow zooms/punch-ins applied','Relevant B-roll added','Transitions are clean','Audio is clear','Visual continuity checked'],'Text work (owner)':['Fixed headline created','Captions/subtitles created','Caption sync checked','Text placement checked'],'Final review':['Correct aspect ratio','Export quality checked','No unwanted text or watermarks','Final video approved','Published URL added']};
@@ -19,6 +22,11 @@ export default function App(){
  const {clips,team,campaigns=[]}=data;
  useEffect(()=>{if(!sb)return;sb.auth.getSession().then(r=>setMe(r.data.session?.user.id||''));
   const {data:a}=sb.auth.onAuthStateChange((_,s)=>setMe(s?.user.id||''));return()=>a.subscription.unsubscribe()},[]);
+ async function enter(code){
+  const {error}=await sb.rpc('enter',{c:code||null});
+  if(error)setMsg(error.message);
+  if(!error||error.message.includes('Invite'))try{localStorage.removeItem('invite')}catch{}
+ }
  async function load(){
   const [p,c]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)')]);
   if(p.error||c.error){setMsg('Offline or unreachable. Showing the last saved copy; changes are off.');return}
@@ -28,7 +36,8 @@ export default function App(){
  }
  useEffect(()=>{if(!me){setData({clips:[],team:[]});return}
   try{const x=JSON.parse(localStorage.getItem('cb:'+me));if(x)setData(x)}catch{}
-  load();let t;const later=()=>{clearTimeout(t);t=setTimeout(load,300)};
+  let code=null;try{code=localStorage.getItem('invite')}catch{}
+  enter(code).then(load);let t;const later=()=>{clearTimeout(t);t=setTimeout(load,300)};
   const ch=sb.channel('all').on('postgres_changes',{event:'*',schema:'public'},later).subscribe(s=>s==='SUBSCRIBED'&&later());
   const poll=setInterval(load,60000);addEventListener('online',later);document.addEventListener('visibilitychange',later);
   return()=>{sb.removeChannel(ch);clearInterval(poll);clearTimeout(t);removeEventListener('online',later);document.removeEventListener('visibilitychange',later)}},[me]);
@@ -40,10 +49,10 @@ export default function App(){
  if(!sb)return <main>Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, then rebuild.</main>;
  if(me===null)return <main>Loading…</main>;
  const toast=msg&&<div id="t" role="status" onClick={()=>setMsg('')}>{msg}</div>;
- if(!me)return <main><h1>Sign in</h1><form onSubmit={async e=>{const {error}=await sb.auth.signInWithPassword(formData(e));setMsg(error?.message||'')}}><Field label="Email" name="email" type="email" required/><Field label="Password" name="password" type="password" required/><button className="pri">Sign in</button></form><p><button onClick={async()=>{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)setMsg(error.message)}}>Continue with Google</button></p>{toast}</main>;
+ if(!me)return <main><h1>Clipboard</h1><p className="mut">Sign in to see your team’s clips.</p><button className="pri" onClick={async()=>{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)setMsg(error.message)}}>Continue with Google</button>{toast}</main>;
  const user=team.find(t=>t.id===me);
  const signOut=async()=>{try{localStorage.removeItem('cb:'+me)}catch{}await sb.auth.signOut({scope:'local'});setView('home')};
- if(!user)return <main><h1>Join the team</h1><form onSubmit={async e=>{const d=formData(e),{error}=await sb.rpc('join_team',{n:d.name,r:d.role,c:d.code});if(error)return setMsg(error.message);await load()}}><Field label="Your name" name="name" required/><label>I am an<select name="role"><option value="editor">Editor</option><option value="owner">Owner</option></select></label><Field label="Invite code for that role" name="code" type="password" required/><button className="pri">Join</button></form><p className="mut">Already a member? This screen closes once your data loads.</p><button onClick={signOut}>Sign out</button>{toast}</main>;
+ if(!user)return <main><h1>Join the team</h1><p className="mut">Owners and members go straight in once loaded. New here? Enter your invite code.</p><form onSubmit={async e=>{await enter(formData(e).code);await load()}}><Field label="Invite code" name="code" required/><button className="pri">Join</button></form><p><button onClick={signOut}>Use another Google account</button></p>{toast}</main>;
  const owner=user.role==='owner',mine=clips.filter(c=>owner||c.editor===me),name=id=>team.find(t=>t.id===id)?.name||'Unassigned';
 
  async function run(query){
@@ -93,7 +102,7 @@ export default function App(){
   <div className="row"><button onClick={()=>setMonth(new Date(y,m-1,1))}>Previous</button><b className="grow">{month.toLocaleString('en',{month:'long',year:'numeric'})}</b><button onClick={()=>setMonth(new Date(y,m+1,1))}>Next</button></div>
   <div className="cal">{[...Array(new Date(y,m,1).getDay())].map((_,i)=><div key={'b'+i}/>)}{[...Array(new Date(y,m+1,0).getDate())].map((_,i)=>{const d=iso(new Date(y,m,i+1));return <button key={d} className={d===day?'sel':''} onClick={()=>setDay(day===d?'':d)}>{i+1}<br/>{mine.some(x=>x.pub===d)?'•':'\u00a0'}</button>})}</div>
   {day?sec(day,mine.filter(x=>x.pub===day))||<p className="mut">Nothing planned.</p>:<>{sec('Overdue',mine.filter(late))}{sec('Planned',mine.filter(x=>x.status<7&&!late(x)&&(x.pub||x.status>4)))}{sec('Published',mine.filter(x=>x.status===7))}</>}</>}
- else if(view==='team')page=<><h1>Team</h1>{team.map(t=>{const a=mine.filter(x=>x.editor===t.id&&x.status<7);return <div className="card row" key={t.id}><Av id={t.id}/><span className="grow"><b>{t.name}</b><div className="mut">{t.role}{(owner||t.id===me)&&` · ${a.length} active`}</div>{a.map(x=><div className="mut" key={x.id}>{x.title}: {S[x.status]}</div>)}</span></div>})}<button onClick={signOut}>Sign out</button></>;
+ else if(view==='team')page=<><h1>Team</h1>{team.map(t=>{const a=mine.filter(x=>x.editor===t.id&&x.status<7);return <div className="card row" key={t.id}><Av id={t.id}/><span className="grow"><b>{t.name}</b><div className="mut">{t.role}{(owner||t.id===me)&&` · ${a.length} active`}</div>{a.map(x=><div className="mut" key={x.id}>{x.title}: {S[x.status]}</div>)}</span></div>})}{owner&&<Invite/>}<button onClick={signOut}>Sign out</button></>;
  else if(view==='play')page=<><button onClick={()=>go('home')}>Back</button><h1>Editing playbook</h1>{Object.entries(PLAY).map(([t,a])=><div className="card" key={t}><b>{t}</b><ul>{a.map(x=><li key={x}>{x}</li>)}</ul></div>)}</>;
  else page=<p>This clip is no longer available.</p>;
  return <><main>{Object.keys(here).some(id=>id!==me)&&<div className="mut">Online now: {Object.keys(here).filter(id=>id!==me).map(name).join(', ')}</div>}{page}</main>{toast}<Assistant data={data} mine={mine} owner={owner} S={S} CHECK={CHECK} run={run} raised={view==='clip'}/><nav>{Object.entries(ICON).map(([v,d])=>{const on=view===v||(v==='clips'&&view==='clip'),t=v[0].toUpperCase()+v.slice(1);return <button key={v} aria-label={t} className={on?'on':''} onClick={()=>go(v)}><svg viewBox="0 0 24 24"><path d={d}/></svg>{on&&t}</button>})}</nav></>;
