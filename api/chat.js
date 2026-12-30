@@ -7,8 +7,6 @@ export default async function handler(req,res){
  const u=await fetch(url+'/auth/v1/user',{headers});if(!u.ok)return res.status(401).json({error:'Sign in again.'});
  const {id}=await u.json(),m=await fetch(`${url}/rest/v1/profiles?select=id&id=eq.${id}`,{headers});
  if(!m.ok||!(await m.json()).length)return res.status(403).json({error:'Team members only.'});
- const q=await fetch(url+'/rest/v1/rpc/use_ai',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:'{}'});
- if(!q.ok||!(await q.json()))return res.status(429).json({error:'Daily AI limit reached, or upgrade.sql has not been run.'});
  const {messages,tools}=req.body||{};
  if(!Array.isArray(messages)||JSON.stringify(req.body).length>60000)return res.status(400).json({error:'Request too large.'});
  for(const [api,env,models] of P){const key=process.env[env];if(!key)continue;

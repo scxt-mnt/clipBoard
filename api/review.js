@@ -12,8 +12,6 @@ export default async function handler(req,res){
  try{
   const r=await fetch(`${url}/rest/v1/clips?id=eq.${clip}&select=*,campaigns(*)`,{headers:h}),c=r.ok&&(await r.json())[0];
   if(!c)return fail(403,'You cannot review this clip.');
-  const q=await fetch(url+'/rest/v1/rpc/use_ai',{method:'POST',headers:json,body:'{}'});
-  if(!q.ok||!(await q.json()))return fail(429,'Daily AI limit reached, or upgrade.sql has not been run.');
   const get=p=>fetch(`${url}/storage/v1/object/authenticated/files/${p.split('/').map(encodeURIComponent).join('/')}`,{headers:h});
   const v=await get(path);if(!v.ok)return fail(404,'Video not found.');
   const type=v.headers.get('content-type')||'video/mp4',bytes=Buffer.from(await v.arrayBuffer()),k={'x-goog-api-key':key};
