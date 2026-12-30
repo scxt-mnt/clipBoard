@@ -16,6 +16,15 @@ alter table clips add column if not exists team_id uuid references teams on dele
 alter table campaigns add column if not exists team_id uuid references teams on delete cascade;
 alter table invites add column if not exists team_id uuid references teams on delete cascade;
 
+-- Indexes for RLS and foreign-key lookups (safe to run again).
+create index if not exists clips_team_id_idx on clips(team_id);
+create index if not exists clips_editor_idx on clips(editor);
+create index if not exists clips_campaign_id_idx on clips(campaign_id);
+create index if not exists comments_clip_id_idx on comments(clip_id);
+create index if not exists profiles_team_id_idx on profiles(team_id);
+create index if not exists campaigns_team_id_idx on campaigns(team_id);
+create index if not exists invites_team_id_idx on invites(team_id);
+
 -- Keep any data made before teams existed
 do $$ declare t uuid; begin
  if exists(select 1 from profiles where team_id is null) then

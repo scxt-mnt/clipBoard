@@ -31,7 +31,9 @@ export default function App(){
  const back=useRef('home');
  const [tab,setTab]=useState(''),[month,setMonth]=useState(new Date()),[day,setDay]=useState(''),[camp,setCamp]=useState(''),[q,setQ]=useState(''),[revise,setRevise]=useState(false),[sure,setSure]=useState(false),[here,setHere]=useState({}),presence=useRef(null);
  const [ready,setReady]=useState(false),[err,setErr]=useState(''),[busy,setBusy]=useState(false),[saving,setSaving]=useState(0),timer=useRef(null),[part,setPart]=useState('video'),[newOpen,setNewOpen]=useState(false),toastTimer=useRef(null);
- useEffect(()=>()=>clearTimeout(toastTimer.current),[]);
+ const meRef=useRef(me),loadSeq=useRef(0),alive=useRef(true);
+ useEffect(()=>{meRef.current=me},[me]);
+ useEffect(()=>{alive.current=true;return()=>{alive.current=false;loadSeq.current++;clearTimeout(toastTimer.current)}},[]);
  // Brief confirmations clear themselves; errors stay until dismissed.
  const flash=(text,auto=0)=>{clearTimeout(toastTimer.current);setMsg(text);if(auto)toastTimer.current=setTimeout(()=>setMsg(''),auto)};
  const {clips,team,campaigns=[]}=data,tid=team.find(t=>t.id===me)?.team_id;
@@ -40,28 +42,38 @@ export default function App(){
  useEffect(()=>{const sync=()=>{const r=readHash();setView(r.view);if(r.view==='clip'){setCur(r.id);setPart('video')}setRevise(false);setSure(false);setNewOpen(false);scrollTo(0,0)};
   addEventListener('hashchange',sync);return()=>removeEventListener('hashchange',sync)},[]);
  async function enter(code){
-  const {error}=code?await sb.rpc('join_team',{c:code}):{};
-  if(error)setMsg(error.message);
-  if(!error||/Invite|already/.test(error.message))try{localStorage.removeItem('invite')}catch{}
+  if(!code)return;
+  try{const {error}=await sb.rpc('join_team',{c:code});if(error)setMsg(error.message);
+   if(!error||/Invite|already/.test(error.message))try{localStorage.removeItem('invite')}catch{}}
+  catch(e){setMsg('Couldn’t join team: '+(e?.message||'try again.'))}
  }
  async function load(){
-  const [p,c,k]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)'),sb.from('campaigns').select('*').order('name')]);
+  if(!me)return false;
+  const seq=++loadSeq.current;
+  let p,c,k;
+  try{[p,c,k]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)'),sb.from('campaigns').select('*').order('name')]);}
+  catch(e){p=c=k={error:{message:e?.message||'network error'}};}
+  if(seq!==loadSeq.current||meRef.current!==me||!alive.current)return false;
   const bad=p.error||c.error;
-  if(bad){const why=navigator.onLine?'Couldn’t load your data: '+bad.message:'Couldn’t load your data: this device is offline.';setErr(why);setMsg(why);return}
+  if(bad){const why=navigator.onLine?'Couldn’t load your data: '+bad.message:'Couldn’t load your data: this device is offline.';setErr(why);setMsg(why);return false}
   setErr('');setMsg(m=>m.startsWith('Couldn’t load')?'':m);
   if(k.error)setMsg('Campaigns are not set up yet. Run campaigns.sql in Supabase.');
-  const next={team:p.data,clips:c.data,campaigns:k.data||[]};setData(next);setReady(true);
+  const next={team:p.data||[],clips:c.data||[],campaigns:k.data||[]};setData(next);setReady(true);
   try{localStorage.setItem('cb:'+me,JSON.stringify(next))}catch{}
+  return true;
  }
  // Saves and live updates share one timer, so a change reloads the data once.
- const refresh=()=>{clearTimeout(timer.current);timer.current=setTimeout(load,400)};
+ const refresh=()=>{clearTimeout(timer.current);timer.current=setTimeout(()=>{load()},400)};
  useEffect(()=>{setReady(false);setErr('');if(!me){setData({clips:[],team:[]});return}
+  let cancelled=false;
   try{const x=JSON.parse(localStorage.getItem('cb:'+me));if(x)setData(x)}catch{}
   let code=null;try{code=localStorage.getItem('invite')}catch{}
-  enter(code).then(load);const later=refresh;
+  (async()=>{await enter(code);if(!cancelled)await load()})();
+  const later=()=>{if(!document.hidden)refresh()};
   const ch=sb.channel('all').on('postgres_changes',{event:'*',schema:'public'},later).subscribe(s=>s==='SUBSCRIBED'&&later());
-  const poll=setInterval(load,180000);addEventListener('online',later);document.addEventListener('visibilitychange',later);
-  return()=>{sb.removeChannel(ch);clearInterval(poll);clearTimeout(timer.current);removeEventListener('online',later);document.removeEventListener('visibilitychange',later)}},[me]);
+  const poll=setInterval(later,180000),onVisible=()=>{if(!document.hidden)later()};
+  addEventListener('online',later);document.addEventListener('visibilitychange',onVisible);
+  return()=>{cancelled=true;sb.removeChannel(ch);clearInterval(poll);clearTimeout(timer.current);removeEventListener('online',later);document.removeEventListener('visibilitychange',onVisible)}},[me]);
 
  useEffect(()=>{if(!me||!tid)return;const ch=sb.channel('here:'+tid,{config:{presence:{key:me}}});presence.current=ch;
   ch.on('presence',{event:'sync'},()=>setHere({...ch.presenceState()})).subscribe(s=>s==='SUBSCRIBED'&&ch.track({clip:null}));return()=>{presence.current=null;sb.removeChannel(ch)}},[me,tid]);
@@ -70,11 +82,11 @@ export default function App(){
  if(!sb)return <main>Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, then rebuild.</main>;
  if(me===null)return <main>Loading…</main>;
  const toast=msg&&<div id="t" className={/^(Not saved|You are offline|Couldn|That didn)/.test(msg)?'err':''} role={/^(Not saved|You are offline|Couldn|That didn)/.test(msg)?'alert':'status'}><span className="grow">{msg}</span><button type="button" className="toast-x" aria-label="Dismiss message" onClick={()=>setMsg('')}>×</button></div>;
- if(!me)return <main className="gate"><h1>Clipboard</h1><p className="mut">Plan, edit and publish short clips with your team.</p><button className="pri" onClick={async()=>{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)flash(error.message)}}>Continue with Google</button><Install/>{toast}</main>;
+ if(!me)return <main className="gate"><h1>Clipboard</h1><p className="mut">Plan, edit and publish short clips with your team.</p><button className="pri" onClick={async()=>{try{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)flash(error.message)}catch(e){flash('Could not sign in: '+(e?.message||'try again.'))}}}>Continue with Google</button><Install/>{toast}</main>;
  const user=team.find(t=>t.id===me);
- const signOut=async()=>{try{localStorage.removeItem('cb:'+me)}catch{}await sb.auth.signOut({scope:'local'});if(location.hash)history.replaceState(null,'',location.pathname+location.search);setCur(null);setView('home')};
+ const signOut=async()=>{try{localStorage.removeItem('cb:'+me)}catch{}try{await sb.auth.signOut({scope:'local'})}catch(e){flash('Could not sign out: '+(e?.message||'try again.'));return}if(location.hash)history.replaceState(null,'',location.pathname+location.search);setCur(null);setView('home')};
  if(!user&&!ready)return <main className="gate">{err?<><h1>Can’t reach your workspace</h1><p role="alert">{err}</p><button className="pri" onClick={load}>Try again</button><button onClick={signOut}>Use another account</button></>:<p>Loading your workspace…</p>}</main>;
- if(!user){const setup=async(fn,args)=>{setBusy(true);setMsg('');const {error}=await sb.rpc(fn,args);if(error)setMsg('That didn’t work: '+error.message);else await load();setBusy(false)};
+ if(!user){const setup=async(fn,args)=>{setBusy(true);setMsg('');try{const {error}=await sb.rpc(fn,args);if(error)setMsg('That didn’t work: '+error.message);else await load()}catch(e){setMsg('That didn’t work: '+(e?.message||'try again.'))}finally{setBusy(false)}};
   return <main className="gate"><h1>Set up your team</h1><p className="mut">Create a new team, or join one with an invite code.</p>
   <form className="card" onSubmit={e=>{const {name}=formData(e);setup('create_team',{team_name:name})}}><Field label="Team name" name="name" required maxLength={60} pattern=".*\S.*"/><button className="pri" disabled={busy}>Create team</button></form>
   <form className="card" onSubmit={e=>{const {code}=formData(e);setup('join_team',{c:code})}}><Field label="Invite code" name="code" required/><button disabled={busy}>Join team</button></form>
@@ -83,9 +95,14 @@ export default function App(){
 
  async function run(query){
   if(!navigator.onLine){setMsg('You are offline, so this was not saved.');return false}
-  setSaving(n=>n+1);const {data:d,error}=await query;setSaving(n=>n-1);
+  setSaving(n=>n+1);
+  let d,error;
+  try{({data:d,error}=await query)}
+  catch(e){error={message:e?.message||'network error'}}
+  finally{setSaving(n=>Math.max(0,n-1))}
   const bad=error||(Array.isArray(d)&&!d.length);
-  flash(bad?(!error||error.message==='CONFLICT'?'Not saved: this item changed or you no longer have access. Refresh and try again.':'Not saved: '+error.message):'Saved',bad?0:1400);
+  const why=!error||error.message==='CONFLICT'?'this item changed or you no longer have access. Refresh and try again.':(error.message||'network error');
+  flash(bad?'Not saved: '+why:'Saved',bad?0:1400);
   refresh();return !bad;
  }
  const patch=(c,v,d)=>{for(const k of ['deadline','pub','editor'])if(d[k]==='')d[k]=null;const merge=row=>setData(s=>({...s,clips:s.clips.map(x=>x.id===c.id?{...x,...row}:x)}));

@@ -6,7 +6,8 @@ export default function Assistant({data,mine,owner,S,CHECK,run,raised,openClip})
  const [open,setOpen]=useState(false),[tab,setTab]=useState('chat'),[log,setLog]=useState([]),[busy,setBusy]=useState(false),[status,setStatus]=useState(''),[auto,setAuto]=useState(()=>{try{return localStorage.getItem('auto')==='1'}catch{return false}});
  // Never applied without a tap: deleting, approving, scheduling, publishing.
  const safe=p=>p.n!=='delete_clip'&&!(p.d.status>=5)&&p.d.pub===undefined;
- const end=useRef(null);
+ const end=useRef(null),busyRef=useRef(false),scanRef=useRef(false),alive=useRef(true);
+ useEffect(()=>{alive.current=true;return()=>{alive.current=false}},[]);
  useEffect(()=>{end.current?.scrollIntoView({block:'nearest'})},[log.length,busy,open,tab]);
  useEffect(()=>{if(!open)return;const key=e=>{if(e.key==='Escape')setOpen(false)};addEventListener('keydown',key);return()=>removeEventListener('keydown',key)},[open]);
  const {team,campaigns=[]}=data,items=Object.values(CHECK).flat();
@@ -28,13 +29,13 @@ ${JSON.stringify({team:team.map(({id,name,role})=>({id,name,role})),campaigns,to
  const last=useRef(0),seen=useRef(''),latest=useRef(null);
  const sig=mine.map(c=>[c.id,c.status,c.title,c.editor,c.deadline,c.notes,c.comments.filter(k=>!k.text.startsWith('Caption idea')).length].join()).join('|');
  async function scan(){
-  if(scanning||!mine.length||document.hidden)return;
-  setScanning(true);last.current=Date.now();seen.current=sig;
+  if(scanRef.current||!mine.length||document.hidden)return;
+  scanRef.current=true;setScanning(true);last.current=Date.now();seen.current=sig;
   try{const allowed=tools.filter(t=>['update_clip','add_comment'].includes(t.function.name));
    const j=await post('/api/chat',{tools:allowed,messages:[{role:'system',content:system()},{role:'user',content:'Proactive check. In at most 3 short lines, say what matters most now. Also propose up to 4 changes with tool calls: deadlines, priorities or editors that need fixing, and for clips close to publishing that lack one, a comment starting "Caption idea:" with a hook headline and caption based on the title and notes.'}]});
-   setLive({text:j.text,p:propose(j.calls),at:new Date().toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})});
-  }catch(e){seen.current='';setLive(l=>({...l,text:e.message}))}
-  setScanning(false);
+   if(alive.current)setLive({text:j.text,p:propose(j.calls),at:new Date().toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})});
+  }catch(e){if(alive.current){seen.current='';setLive(l=>({...l,text:e.message}))}}
+  finally{scanRef.current=false;if(alive.current)setScanning(false)}
  }
  // An automatic check never replaces suggestions you are looking at.
  latest.current=()=>{if(!(open&&live.p.some(p=>!p.state)))scan()};
@@ -73,15 +74,18 @@ ${JSON.stringify({team:team.map(({id,name,role})=>({id,name,role})),campaigns,to
   }
   return run(sb.from('clips').update(d).eq('id',c.id).eq('version',c.version).select('id'));
  }
- const mark=(p,state)=>{p.state=state;setLog(l=>[...l])};
+ const mark=(p,state)=>{p.state=state;if(alive.current)setLog(l=>[...l])};
  async function approve(p){
-  if(p.n==='delete_clip'&&!p.sure){p.sure=true;return setLog(l=>[...l])}
+  if(p.n==='delete_clip'&&!p.sure){p.sure=true;return mark(p,'')}
   mark(p,'Working…');mark(p,await exec(p)?'Done':'Not applied');
  }
  async function approveAll(list){await Promise.all(list.filter(p=>!p.state&&p.n!=='delete_clip').map(approve))}
- const post=async(url,body)=>{const {data:s}=await sb.auth.getSession();
-  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+s.session.access_token},body:JSON.stringify(body)});
-  const j=await r.json().catch(()=>({error:'The server did not answer.'}));if(!r.ok)throw new Error(j.error);return j};
+ const post=async(url,body)=>{
+  const {data:s,error}=await sb.auth.getSession(),token=s?.session?.access_token;
+  if(error||!token)throw new Error('Sign in again.');
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({error:'The server did not answer.'}));if(!r.ok)throw new Error(j.error||'The request failed.');return j;
+ };
  // Runs the read-only tools itself, then lets the model continue. Changes still wait for approval.
  async function think(messages){
   let sources=[],suggestions='';
@@ -100,14 +104,14 @@ ${JSON.stringify({team:team.map(({id,name,role})=>({id,name,role})),campaigns,to
  }
  const card=(p,k)=><div className="card proposal" key={k}><div>{p.label}</div><div className="row">{p.state?<span className="mut">{p.state}</span>:<><button type="button" className="pri" onClick={()=>approve(p)}>{p.sure?'Confirm delete':'Approve'}</button><button type="button" onClick={()=>mark(p,'Skipped')}>Skip</button></>}</div></div>;
  async function send(text){
-  if(busy||!text.trim())return;setTab('chat');setBusy(true);setStatus('Thinking…');
+  if(busyRef.current||!text.trim())return;busyRef.current=true;setTab('chat');setBusy(true);setStatus('Thinking…');
   const history=[...log,{role:'user',content:text}];setLog(history);
   try{const j=await think([{role:'system',content:system()},...history.slice(-8).map(m=>({role:m.role,content:m.content||'(proposed changes)'}))]);
    const p=propose(j.calls);
-   setLog(l=>[...l,{role:'assistant',content:j.text||(p.length?'':'I could not turn that into a valid change.'),p,model:j.model,sources:j.sources,suggestions:j.suggestions}]);
+   if(alive.current)setLog(l=>[...l,{role:'assistant',content:j.text||(p.length?'':'I could not turn that into a valid change.'),p,model:j.model,sources:j.sources,suggestions:j.suggestions}]);
    if(auto)await Promise.all(p.filter(safe).map(approve));
-  }catch(e){setLog(l=>[...l,{role:'assistant',content:e.message||'Could not reach the assistant.'}])}
-  setBusy(false);
+  }catch(e){if(alive.current)setLog(l=>[...l,{role:'assistant',content:e?.message||'Could not reach the assistant.'}])}
+  finally{busyRef.current=false;if(alive.current)setBusy(false)}
  }
  if(!open)return <button type="button" className={'fab pri'+(raised?' up':'')} aria-label={`Open AI assistant, ${count} suggestions`} onClick={()=>setOpen(true)}>AI{count>0&&<span className="badge">{count}</span>}</button>;
  const prompts=['What should I do next?','Research hooks trending now','Plan this week’s deadlines','Fix clips stuck in revision'];

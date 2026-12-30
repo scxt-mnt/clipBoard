@@ -33,20 +33,23 @@ export default async function handler(req,res){
  const {clip,path}=req.body||{};
  if(!key)return fail(503,'GEMINI_API_KEY is not set.');
  if(!/^[0-9a-f-]{36}$/.test(clip||'')||typeof path!=='string'||path.includes('..')||path.split('/')[2]!==clip)return fail(400,'Bad request.');
- const created=[],k={'x-goog-api-key':key};
- const cleanup=()=>{for(const n of created)fetch(`${G}/v1beta/${n}`,{method:'DELETE',headers:k}).catch(()=>{})};
+ const created=[],k={'x-goog-api-key':key};let cleaning=null;
+ const cleanup=async()=>{const names=created.splice(0);await Promise.allSettled(names.map(n=>fetch(`${G}/v1beta/${n}`,{method:'DELETE',headers:k,signal:AbortSignal.timeout(5000)})))};
  try{
+  // The requester's role decides which checklist rows we try to write. RLS enforces the same rule.
+  // Resolve it in parallel with the clip lookup instead of adding a serial round trip.
+  const roleP=(async()=>{
+   try{
+    const payload=JSON.parse(Buffer.from(auth.replace(/^Bearer\s+/i,'').split('.')[1]||'','base64url').toString()||'{}');
+    if(!payload.sub)return false;
+    const p=await fetch(`${url}/rest/v1/profiles?id=eq.${payload.sub}&select=role`,{headers:h});
+    return p.ok&&(await p.json())[0]?.role==='owner';
+   }catch{return false}
+  })();
   const r=await fetch(`${url}/rest/v1/clips?id=eq.${clip}&select=*,campaigns(*)`,{headers:h}),c=r.ok&&(await r.json())[0];
   if(!c)return fail(403,'You cannot review this clip.');
-  // The requester's role decides which checklist rows we try to write. RLS enforces the same rule.
-  let isOwner=false;
-  try{
-   const payload=JSON.parse(Buffer.from(auth.replace(/^Bearer\s+/i,'').split('.')[1]||'','base64url').toString()||'{}');
-   if(payload.sub){const p=await fetch(`${url}/rest/v1/profiles?id=eq.${payload.sub}&select=role`,{headers:h});isOwner=p.ok&&(await p.json())[0]?.role==='owner'}
-  }catch{}
+  const team=path.split('/')[0],campaignId=c.campaign_id;
   const get=p=>fetch(`${url}/storage/v1/object/authenticated/files/${p.split('/').map(encodeURIComponent).join('/')}`,{headers:h});
-  const v=await get(path);if(!v.ok)return fail(404,'Video not found.');
-  const type=v.headers.get('content-type')||'video/mp4',bytes=Buffer.from(await v.arrayBuffer());
 
   async function uploadVideo(data,mime,polls){
    const start=await fetch(G+'/upload/v1beta/files',{method:'POST',headers:{...k,'X-Goog-Upload-Protocol':'resumable','X-Goog-Upload-Command':'start','X-Goog-Upload-Header-Content-Length':String(data.length),'X-Goog-Upload-Header-Content-Type':mime,'Content-Type':'application/json'},body:'{"file":{}}'});
@@ -58,26 +61,55 @@ export default async function handler(req,res){
    return file;
   }
 
+  // Fetch the main video, reference videos and campaign documents independently, in parallel.
+  const mainP=(async()=>{
+   const v=await get(path);
+   if(!v.ok)return null;
+   return {type:v.headers.get('content-type')||'video/mp4',bytes:Buffer.from(await v.arrayBuffer())};
+  })();
+
   // Campaign reference videos: the quality standard, not just written rules. Strict limits keep the review fast.
-  const team=path.split('/')[0],campaignId=c.campaign_id;
-  let refs=[],refNote='';
-  if(campaignId){
-   const folder=`${team}/campaigns/${campaignId}/reference-videos`;
-   const l=await fetch(url+'/storage/v1/object/list/files',{method:'POST',headers:json,body:JSON.stringify({prefix:folder,limit:20})}).catch(()=>null);
-   const list=l&&l.ok?await l.json().catch(()=>[]):[];
-   const candidates=(Array.isArray(list)?list:[]).filter(f=>f?.name&&!f.name.startsWith('.')).sort((a,b)=>String(b.name).localeCompare(String(a.name)));
-   for(const f of candidates.slice(0,MAX_REFS+2)){
-    if(refs.length>=MAX_REFS)break;
-    const d=await get(`${folder}/${f.name}`).catch(()=>null);if(!d?.ok)continue;
-    const t=d.headers.get('content-type')||'';
-    if(!/^video\//.test(t))continue;
-    const len=+(d.headers.get('content-length')||f.metadata?.size||0);
-    if(len>MAX_REF_BYTES){refNote='A reference video was skipped because it is over 25 MB.';continue}
-    const buf=Buffer.from(await d.arrayBuffer());
-    if(buf.length>MAX_REF_BYTES){refNote='A reference video was skipped because it is over 25 MB.';continue}
-    refs.push({buf,type:t});
+  // Downloaded one at a time to cap peak memory; overlaps with the main video and document downloads.
+  const refsP=(async()=>{
+   const refs=[];let refNote='';
+   if(campaignId){
+    const folder=`${team}/campaigns/${campaignId}/reference-videos`;
+    const l=await fetch(url+'/storage/v1/object/list/files',{method:'POST',headers:json,body:JSON.stringify({prefix:folder,limit:20})}).catch(()=>null);
+    const list=l&&l.ok?await l.json().catch(()=>[]):[];
+    const candidates=(Array.isArray(list)?list:[]).filter(f=>f?.name&&!f.name.startsWith('.')).sort((a,b)=>String(b.name).localeCompare(String(a.name)));
+    for(const f of candidates.slice(0,MAX_REFS+2)){
+     if(refs.length>=MAX_REFS)break;
+     const d=await get(`${folder}/${f.name}`).catch(()=>null);if(!d?.ok)continue;
+     const t=d.headers.get('content-type')||'';
+     if(!/^video\//.test(t))continue;
+     const len=+(d.headers.get('content-length')||f.metadata?.size||0);
+     if(len>MAX_REF_BYTES){refNote='A reference video was skipped because it is over 25 MB.';continue}
+     const buf=Buffer.from(await d.arrayBuffer());
+     if(buf.length>MAX_REF_BYTES){refNote='A reference video was skipped because it is over 25 MB.';continue}
+     refs.push({buf,type:t});
+    }
    }
-  }
+   return {refs,refNote};
+  })();
+
+  // Campaign documents can be downloaded in parallel; only a handful of small files pass the filters.
+  const docsP=(async()=>{
+   if(!campaignId)return [];
+   const folder=`${team}/campaigns/${campaignId}`;
+   const l=await fetch(url+'/storage/v1/object/list/files',{method:'POST',headers:json,body:JSON.stringify({prefix:folder,limit:5})});
+   const list=l.ok?await l.json():[];
+   const fetched=await Promise.all((Array.isArray(list)?list:[]).filter(f=>f?.id&&f.name).map(async f=>{
+    const d=await get(`${folder}/${f.name}`),t=d.headers.get('content-type')||'';
+    if(!d.ok||!/pdf|^text|^image/.test(t)||!(f.metadata?.size<MAX_DOC_BYTES))return null;
+    return {inline_data:{mime_type:/^text/.test(t)?'text/plain':t,data:Buffer.from(await d.arrayBuffer()).toString('base64')}};
+   }));
+   return fetched.filter(Boolean);
+  })();
+
+  const [main,{refs,refNote},docParts]=await Promise.all([mainP,refsP,docsP]);
+  if(!main)return fail(404,'Video not found.');
+  const {bytes,type}=main,isOwner=await roleP;
+
   const [mainFile,refResults]=await Promise.all([
    uploadVideo(bytes,type,30),
    Promise.all(refs.map(x=>uploadVideo(x.buf,x.type,10).then(file=>({file,type:x.type})).catch(()=>null)))
@@ -85,17 +117,7 @@ export default async function handler(req,res){
   const refOK=refResults.filter(Boolean);
   const parts=[{file_data:{mime_type:type,file_uri:mainFile.uri}}];
   for(const ref of refOK)parts.push({file_data:{mime_type:ref.type,file_uri:ref.file.uri}});
-
-  if(campaignId){
-   const folder=`${team}/campaigns/${campaignId}`;
-   const l=await fetch(url+'/storage/v1/object/list/files',{method:'POST',headers:json,body:JSON.stringify({prefix:folder,limit:5})});
-   for(const f of l.ok?await l.json():[]){
-    if(!f?.id||!f.name)continue;
-    const d=await get(`${folder}/${f.name}`),t=d.headers.get('content-type')||'';
-    if(d.ok&&/pdf|^text|^image/.test(t)&&f.metadata?.size<MAX_DOC_BYTES)
-     parts.push({inline_data:{mime_type:/^text/.test(t)?'text/plain':t,data:Buffer.from(await d.arrayBuffer()).toString('base64')}});
-   }
-  }
+  parts.push(...docParts);
 
   const m=c.campaigns||{};
   const refLine=refOK.length
@@ -123,11 +145,12 @@ Return JSON only:
   let text=await generate({generationConfig:{responseMimeType:'application/json',responseSchema:schema}});
   let data=parseJson(text);
   if(!data){text=await generate({});data=parseJson(text)}
-  cleanup();
-  if(!text)return fail(503,'The AI could not review this video. Try again shortly.');
+  // Cleanup runs alongside validation and the database writes, and is always awaited before replying.
+  const cleanP=(cleaning=cleanup());
+  if(!text){await cleanP;return fail(503,'The AI could not review this video. Try again shortly.');}
 
   // Validate the model's checklist votes: exact item names only, never human decisions, owner rows only for owners.
-  let done=[];
+  let done=[],verdict='',review='';
   if(data){
    const seen=new Set();
    for(const row of Array.isArray(data.checklist)?data.checklist:[]){
@@ -136,20 +159,22 @@ Return JSON only:
     seen.add(item);
     if(row.done===true&&(isOwner||!OWNER_ITEMS.includes(item)))done.push(item);
    }
-   const verdict=typeof data.verdict==='string'?data.verdict.trim().slice(0,40):'';
-   const review=typeof data.review==='string'?data.review.trim().slice(0,2500):'';
-   text=[verdict&&'Verdict: '+verdict,review,done.length&&'Checklist ticked automatically: '+done.join(', ')].filter(Boolean).join('\n')||text;
+   verdict=typeof data.verdict==='string'?data.verdict.trim().slice(0,40):'';
+   review=typeof data.review==='string'?data.review.trim().slice(0,2500):'';
   }
 
-  const s=await fetch(url+'/rest/v1/comments',{method:'POST',headers:json,body:JSON.stringify({clip_id:clip,text:'AI review:\n'+text})});
-  if(!s.ok)return fail(500,'Review finished but could not be saved.');
+  // Write checklist rows first so the comment only claims ticks that were actually saved.
   let ticked=[];
   if(done.length){
    const rows=done.map(item=>({clip_id:clip,item,done:true}));
    const cr=await fetch(`${url}/rest/v1/checks?on_conflict=clip_id,item`,{method:'POST',headers:{...json,Prefer:'resolution=merge-duplicates,return=representation'},body:JSON.stringify(rows)});
-   if(cr.ok)ticked=(await cr.json().catch(()=>rows)).map(x=>x.item);
-   else console.error('checks',cr.status,await cr.text().catch(()=>''));
+   if(cr.ok){const got=await cr.json().catch(()=>null);ticked=Array.isArray(got)?got.map(x=>x?.item).filter(x=>typeof x==='string'):rows.map(x=>x.item)}
+   else console.error('review checks',cr.status);
   }
+  const body=[verdict&&'Verdict: '+verdict,review,ticked.length&&'Checklist ticked automatically: '+ticked.join(', ')].filter(Boolean).join('\n')||text;
+  const s=await fetch(url+'/rest/v1/comments',{method:'POST',headers:json,body:JSON.stringify({clip_id:clip,text:'AI review:\n'+body})});
+  if(!s.ok){await cleanP;return fail(500,ticked.length?'Review finished and the checklist was updated, but the feedback comment could not be saved. Try again.':'Review finished but could not be saved.')}
+  await cleanP;
   res.json({ok:true,checked:ticked,references:refOK.length});
- }catch(e){console.error(e);cleanup();fail(500,'Review failed. Try again.')}
+ }catch(e){console.error(e);if(cleaning)await cleaning.catch(()=>{});await cleanup();fail(500,'Review failed. Try again.')}
 }
