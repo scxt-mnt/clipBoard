@@ -12,12 +12,12 @@ export default function Invite(){
   if(error)return setNote(error.message);
   setCode(data.code);setNote('');
  }
- const copy=async t=>{try{await navigator.clipboard.writeText(t);setNote('Copied.')}catch{setNote('Press and hold the text to copy it.')}};
- return <><div className="card"><b>Invite someone</b>
+ const copy=async t=>{try{await navigator.clipboard.writeText(t);setNote('Copied.')}catch{setNote('Press and hold the link to copy it.')}};
+ return <section className="card invite"><h2>Invite someone</h2>
   <label>Role<select value={role} onChange={e=>{setRole(e.target.value);setCode('')}}><option value="editor">Editor</option><option value="owner">Owner (full access)</option></select></label>
-  <button className="pri" onClick={create}>Create invite</button>
-  {code&&<><p>Code: <b>{code}</b></p><p className="mut" style={{overflowWrap:'anywhere'}}>{link}</p><div className="row"><button onClick={()=>copy(link)}>Copy link</button><button onClick={()=>copy(code)}>Copy code</button></div><p className="mut">Works once and expires in 7 days.</p></>}
-  {open.map(i=><div className="row" key={i.code}><span className="grow mut">{i.code} · {i.role}</span><button onClick={()=>cancel(i.code)}>Cancel invite</button></div>)}
-  {note&&<p className="mut">{note}</p>}
- </div></>;
+  <button type="button" className="pri" onClick={create}>Create invite</button>
+  {code&&<div className="invite-result"><div className="row"><span className="mut grow">Invite code</span><b>{code}</b></div><p className="mut invite-link">{link}</p><button type="button" onClick={()=>copy(link)}>Copy invite link</button><p className="mut">Works once and expires in 7 days.</p></div>}
+  {open.length>0&&<><h3>Pending invites</h3>{open.map(i=><div className="row invite-row" key={i.code}><span className="grow mut">{i.code} · {i.role}</span><button type="button" className="small-btn" onClick={()=>cancel(i.code)}>Cancel</button></div>)}</>}
+  {note&&<p className="mut" role="status">{note}</p>}
+ </section>;
 }

@@ -95,6 +95,7 @@ create policy w on campaigns for all using(team_id=my_team() and is_owner()) wit
 create policy o on invites for all using(team_id=my_team() and is_owner()) with check(team_id=my_team() and is_owner());
 create policy r on comments for select using(exists(select 1 from clips where clips.id=clip_id));
 create policy i on comments for insert with check(author=auth.uid() and exists(select 1 from clips where clips.id=clip_id));
+create policy d on comments for delete using(exists(select 1 from clips where clips.id=clip_id) and (is_owner() or author=auth.uid()));
 create policy r on checks for select using(exists(select 1 from clips where clips.id=clip_id));
 create policy w on checks for all using(exists(select 1 from clips where clips.id=clip_id) and (is_owner() or item not in
  ('Fixed headline created','Captions/subtitles created','Caption sync checked','Text placement checked','Final video approved','Published URL added')));

@@ -15,15 +15,15 @@ function analyze(c,clips,late){
  if(free)tips.push(`Assign an editor to ${n(free)}.`);
  if(long)tips.push(`Trim ${n(long)} over ${c.max_seconds} seconds.`);
  if(!clips.length)tips.unshift('Start by adding your first clip idea.');
- return {done,days,tips:tips.length?tips.slice(0,4):['Nothing needs fixing right now.']};
+ return {done,days,tips:tips.length?tips.slice(0,3):['Nothing needs fixing right now.']};
 }
-export default function Campaign({campaigns,value,onChange,clips,owner,save,late}){
+export default function Campaign({campaigns,value,clips,owner,save,late}){
  const [edit,setEdit]=useState(null),c=campaigns.find(x=>x.id===value),a=c&&analyze(c,clips,late);
+ if(!c&&!owner)return null;
  const submit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(e.target));for(const k of ['goal','max_seconds','ends'])d[k]||=null;if(edit.id)d.id=edit.id;if(await save(d))setEdit(null)};
  const f=(k,label,p)=><label>{label}<input name={k} defaultValue={edit[k]||''} {...p}/></label>;
  return <section className="card camp">
-  <label>Which campaign?<select value={value} onChange={e=>{onChange(e.target.value);setEdit(null)}}><option value="">All campaigns</option>{campaigns.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select></label>
-  {c&&<><div className="row"><b className="big">{a.done}{c.goal?' / '+c.goal:''}</b><span className="grow mut">published{!owner&&' (your clips)'}{c.platform&&' · '+c.platform}{a.days>0&&` · ${n(a.days,'day')} left`}</span></div>
+  {c&&a&&<><div className="row"><b className="big">{a.done}{c.goal?' / '+c.goal:''}</b><span className="grow mut">published{!owner&&' (your clips)'}{c.platform&&' · '+c.platform}{a.days>0&&` · ${n(a.days,'day')} left`}</span></div>
    {c.goal&&<div className="bar"><i style={{width:Math.min(a.done/c.goal*100,100)+'%'}}/></div>}
    <h2>Suggestions</h2><ul>{a.tips.map(t=><li key={t}>{t}</li>)}</ul>{c.rules&&<p className="mut">Campaign rules: {c.rules}</p>}</>}
   {owner&&!edit&&<div className="row"><button onClick={()=>setEdit({})}>New campaign</button>{c&&<button onClick={()=>setEdit(c)}>Edit</button>}</div>}
