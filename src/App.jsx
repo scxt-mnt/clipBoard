@@ -19,6 +19,7 @@ const Field=({label,...p})=><label>{label}<input {...p}/></label>;
 export default function App(){
  const [me,setMe]=useState(null),[data,setData]=useState({clips:[],team:[]}),[view,setView]=useState('home'),[cur,setCur]=useState(null),[msg,setMsg]=useState('');
  const [tab,setTab]=useState(''),[month,setMonth]=useState(new Date()),[day,setDay]=useState(''),[camp,setCamp]=useState(''),[q,setQ]=useState(''),[revise,setRevise]=useState(false),[sure,setSure]=useState(false),[here,setHere]=useState({}),presence=useRef(null);
+ const [ready,setReady]=useState(false),[err,setErr]=useState(''),[busy,setBusy]=useState(false);
  const {clips,team,campaigns=[]}=data;
  useEffect(()=>{if(!sb)return;sb.auth.getSession().then(r=>setMe(r.data.session?.user.id||''));
   const {data:a}=sb.auth.onAuthStateChange((_,s)=>setMe(s?.user.id||''));return()=>a.subscription.unsubscribe()},[]);
@@ -29,12 +30,14 @@ export default function App(){
  }
  async function load(){
   const [p,c]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)')]);
-  if(p.error||c.error){setMsg('Offline or unreachable. Showing the last saved copy; changes are off.');return}
+  const bad=p.error||c.error;
+  if(bad){const why=navigator.onLine?'Couldn’t load your data: '+bad.message:'Couldn’t load your data: this device is offline.';setErr(why);setMsg(why);return}
+  setErr('');setMsg(m=>m.startsWith('Couldn’t load')?'':m);
   const k=await sb.from('campaigns').select('*').order('name');if(k.error)setMsg('Campaigns are not set up yet. Run campaigns.sql in Supabase.');
-  const next={team:p.data,clips:c.data,campaigns:k.data||[]};setData(next);
+  const next={team:p.data,clips:c.data,campaigns:k.data||[]};setData(next);setReady(true);
   try{localStorage.setItem('cb:'+me,JSON.stringify(next))}catch{}
  }
- useEffect(()=>{if(!me){setData({clips:[],team:[]});return}
+ useEffect(()=>{setReady(false);setErr('');if(!me){setData({clips:[],team:[]});return}
   try{const x=JSON.parse(localStorage.getItem('cb:'+me));if(x)setData(x)}catch{}
   let code=null;try{code=localStorage.getItem('invite')}catch{}
   enter(code).then(load);let t;const later=()=>{clearTimeout(t);t=setTimeout(load,300)};
@@ -49,11 +52,17 @@ export default function App(){
  if(!sb)return <main>Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, then rebuild.</main>;
  if(me===null)return <main>Loading…</main>;
  const toast=msg&&<div id="t" role="status" onClick={()=>setMsg('')}>{msg}</div>;
- if(!me)return <main><h1>Clipboard</h1><p className="mut">Sign in to see your team’s clips.</p><button className="pri" onClick={async()=>{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)setMsg(error.message)}}>Continue with Google</button>{toast}</main>;
+ if(!me)return <main className="gate"><h1>Clipboard</h1><p className="mut">Plan, edit and publish short clips with your team.</p><button className="pri" onClick={async()=>{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)setMsg(error.message)}}>Continue with Google</button>{toast}</main>;
  const user=team.find(t=>t.id===me);
  const signOut=async()=>{try{localStorage.removeItem('cb:'+me)}catch{}await sb.auth.signOut({scope:'local'});setView('home')};
- if(!user){const pick=async r=>{const {data:d,error}=await sb.rpc('choose_role',{r});setMsg(error?error.message:d==='pending'?'Request sent. The owner needs to approve you in Team.':'');await load()};
-  return <main><h1>Who are you?</h1><p className="mut">Choose once. The first owner gets in right away; everyone else is approved by the owner.</p><div className="row"><button className="pri grow" onClick={()=>pick('owner')}>I’m the owner</button><button className="pri grow" onClick={()=>pick('editor')}>I’m an editor</button></div><form className="card" onSubmit={async e=>{await enter(formData(e).code);await load()}}><Field label="Have an invite code?" name="code" required/><button>Join with code</button></form><p><button onClick={()=>load()}>Check again</button> <button onClick={signOut}>Use another account</button></p>{toast}</main>}
+ if(!user&&!ready)return <main className="gate">{err?<><h1>Can’t reach your workspace</h1><p role="alert">{err}</p><button className="pri" onClick={load}>Try again</button><button onClick={signOut}>Use another account</button></>:<p>Loading your workspace…</p>}</main>;
+ if(!user){const pick=async r=>{setBusy(true);setMsg('');const {data:d,error}=await sb.rpc('choose_role',{r});
+   if(error)setMsg('Couldn’t set up your account: '+error.message);else{if(d==='pending')setMsg('Request sent. The owner needs to approve you in Team.');await load()}setBusy(false)};
+  return <main className="gate"><h1>Set up your account</h1><p className="mut">The first owner gets in right away. The owner approves everyone else.</p>
+  <button className="role" disabled={busy} onClick={()=>pick('owner')}><b>I’m the owner</b><span>Add clips, assign editors, approve and publish</span></button>
+  <button className="role" disabled={busy} onClick={()=>pick('editor')}><b>I’m an editor</b><span>Edit your assigned clips and send them for review</span></button>
+  <form className="card" onSubmit={async e=>{const {code}=formData(e);await enter(code);await load()}}><Field label="Have an invite code?" name="code" required/><button className="pri">Join with code</button></form>
+  <div className="row"><button onClick={load}>Check again</button><button onClick={signOut}>Use another account</button></div>{toast}</main>}
  const owner=user.role==='owner',mine=clips.filter(c=>owner||c.editor===me),name=id=>team.find(t=>t.id===id)?.name||'Unassigned';
 
  async function run(query){
