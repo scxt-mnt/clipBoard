@@ -52,7 +52,8 @@ export default function App(){
  if(!me)return <main><h1>Clipboard</h1><p className="mut">Sign in to see your team’s clips.</p><button className="pri" onClick={async()=>{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)setMsg(error.message)}}>Continue with Google</button>{toast}</main>;
  const user=team.find(t=>t.id===me);
  const signOut=async()=>{try{localStorage.removeItem('cb:'+me)}catch{}await sb.auth.signOut({scope:'local'});setView('home')};
- if(!user)return <main><h1>Join the team</h1><p className="mut">Owners and members go straight in once loaded. New here? Enter your invite code.</p><form onSubmit={async e=>{await enter(formData(e).code);await load()}}><Field label="Invite code" name="code" required/><button className="pri">Join</button></form><p><button onClick={signOut}>Use another Google account</button></p>{toast}</main>;
+ if(!user){const pick=async r=>{const {data:d,error}=await sb.rpc('choose_role',{r});setMsg(error?error.message:d==='pending'?'Request sent. The owner needs to approve you in Team.':'');await load()};
+  return <main><h1>Who are you?</h1><p className="mut">Choose once. The first owner gets in right away; everyone else is approved by the owner.</p><div className="row"><button className="pri grow" onClick={()=>pick('owner')}>I’m the owner</button><button className="pri grow" onClick={()=>pick('editor')}>I’m an editor</button></div><form className="card" onSubmit={async e=>{await enter(formData(e).code);await load()}}><Field label="Have an invite code?" name="code" required/><button>Join with code</button></form><p><button onClick={()=>load()}>Check again</button> <button onClick={signOut}>Use another account</button></p>{toast}</main>}
  const owner=user.role==='owner',mine=clips.filter(c=>owner||c.editor===me),name=id=>team.find(t=>t.id===id)?.name||'Unassigned';
 
  async function run(query){
