@@ -3,6 +3,8 @@ import {sb} from './supabase';
 import Campaign from './Campaign';
 import Assistant from './Assistant';
 import Invite from './Invite';
+import Files from './Files';
+import Install from './Install';
 // Keep an invite from the link while Google sign-in redirects away and back.
 try{const i=new URLSearchParams(location.search).get('invite');if(i)localStorage.setItem('invite',i)}catch{}
 const S=['Idea','Selected','Editing','Ready for review','Revision','Approved','Scheduled','Published'];
@@ -52,7 +54,7 @@ export default function App(){
  if(!sb)return <main>Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, then rebuild.</main>;
  if(me===null)return <main>Loading…</main>;
  const toast=msg&&<div id="t" role="status" onClick={()=>setMsg('')}>{msg}</div>;
- if(!me)return <main className="gate"><h1>Clipboard</h1><p className="mut">Plan, edit and publish short clips with your team.</p><button className="pri" onClick={async()=>{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)setMsg(error.message)}}>Continue with Google</button>{toast}</main>;
+ if(!me)return <main className="gate"><h1>Clipboard</h1><p className="mut">Plan, edit and publish short clips with your team.</p><button className="pri" onClick={async()=>{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)setMsg(error.message)}}>Continue with Google</button><Install/>{toast}</main>;
  const user=team.find(t=>t.id===me);
  const signOut=async()=>{try{localStorage.removeItem('cb:'+me)}catch{}await sb.auth.signOut({scope:'local'});setView('home')};
  if(!user&&!ready)return <main className="gate">{err?<><h1>Can’t reach your workspace</h1><p role="alert">{err}</p><button className="pri" onClick={load}>Try again</button><button onClick={signOut}>Use another account</button></>:<p>Loading your workspace…</p>}</main>;
@@ -84,12 +86,13 @@ export default function App(){
  let page;
  if(view==='home'){const act=scoped.filter(x=>x.status<7),today=iso(new Date()),due=act.filter(x=>late(x)||x.deadline===today||x.pub===today).length;
   const rank=x=>(late(x)?0:10)+(x.priority==='High'?0:5)+(owner?[5,6,7,0,4,1,2,9]:[5,1,2,4,0,6,7,9])[x.status];
-  page=<><div className="row"><div className="grow mut">Hello, {user.name}</div>{owner&&<button className="round" aria-label="Add clip" onClick={()=>go('clips')}>+</button>}</div>
-  <Campaign campaigns={campaigns} value={camp} onChange={setCamp} clips={scoped} owner={owner} late={late} save={d=>run(sb.from('campaigns').upsert(d).select())}/>
+  page=<><div className="row"><div className="grow mut">Hello, {user.name}</div>{owner&&<button className="round" aria-label="Add clip" onClick={()=>{go('clips');setTimeout(()=>{const d=document.querySelector('details');if(d)d.open=true})}}>+</button>}</div>
   <h1>You have<br/>{act.length} active clip{act.length!==1&&'s'}</h1><div className="card row"><span className="grow">{team.map(t=><Av key={t.id} id={t.id}/>)}</span><button onClick={()=>go('play')}>Playbook</button></div>
   <div className="banner">{due?due+' due today or overdue':'Nothing due today'}</div>
   <div className="pills">{[['','All'],[2,'Editing'],[3,'For review'],[5,'Approved'],[7,'Published']].map(([k,t])=><button key={t} className={tab===k?'on':''} onClick={()=>setTab(k)}>{t} {k===''?act.length:scoped.filter(x=>x.status===k).length}</button>)}</div>
-  {list((tab===''?act:scoped.filter(x=>x.status===tab)).sort((a,b)=>rank(a)-rank(b)))}</>}
+  {list((tab===''?act:scoped.filter(x=>x.status===tab)).sort((a,b)=>rank(a)-rank(b)))}
+  <h2>Campaigns</h2><Campaign campaigns={campaigns} value={camp} onChange={setCamp} clips={scoped} owner={owner} late={late} save={d=>run(sb.from('campaigns').upsert(d).select())}/>
+  {camp&&campaigns.find(x=>x.id===camp)&&<Files key={camp} title="Rules and requirements" folder={`${user.team_id}/campaigns/${camp}`} accept=".pdf,.txt,.md,image/*" add={owner} owner={owner}/>}</>}
  else if(view==='clips')page=<><h1>Clips</h1>{owner&&<details className="card"><summary>+ New clip</summary><form onSubmit={async e=>{const d=formData(e),f=e.target;d.editor||=null;d.deadline||=null;if('campaign_id' in d)d.campaign_id||=null;if(await run(sb.from('clips').insert(d).select('id')))f.reset()}}><Field label="Clip title" name="title" required/><Field label="Creator" name="creator"/><Field label="Source video link" name="source"/>{campSelect(camp)}{editorSelect()}<Field label="Deadline" name="deadline" type="date"/><button className="pri">Add clip</button></form></details>}<input type="search" placeholder="Search title or creator" aria-label="Search clips" value={q} onChange={e=>setQ(e.target.value)}/><p/>{list(mine.filter(x=>(x.title+' '+(x.creator||'')).toLowerCase().includes(q.toLowerCase())))}</>;
  else if(view==='clip'&&c){const move=(owner?[1,2,3,5,3,6,7]:{1:2,2:3,4:3})[c.status],checks=Object.fromEntries(c.checks.map(k=>[k.item,k.done]));
   const setStatus=s=>s===4?setRevise(true):patch(c,c.version,{status:s});
@@ -97,8 +100,9 @@ export default function App(){
   <div>Creator: {c.creator||'Not added'}</div><div>Editor: {name(c.editor)}</div>{[['Source',c.source],['Final video',c.final],['Published',c.url]].map(([t,u])=><div key={t} className="grow">{t}: {safe(u)?<a href={u} target="_blank" rel="noopener">Open</a>:u||'Not added'}</div>)}</div>
   <label>Status<select value={c.status} onChange={e=>setStatus(+e.target.value)}>{S.map((s,i)=>(owner||i===c.status||(c.status>0&&c.status<5&&(i===2||i===3)))&&<option key={s} value={i}>{s}</option>)}</select></label>
   {revise&&<form className="card" onSubmit={async e=>{const {text}=formData(e);if(await run(sb.rpc('request_revision',{clip:c.id,note:text,v:c.version})))setRevise(false)}}><label>What needs to change?<textarea name="text" required/></label><button className="pri">Send for revision</button></form>}
+  <Files key={'f'+c.id} title="Video" folder={`${c.team_id}/clips/${c.id}`} accept="video/*" add owner={owner} clip={c.id} onDone={load}/>
   <EditForm key={c.id} clip={c} owner={owner} patch={patch} editorSelect={editorSelect} campSelect={campSelect}/>
-  <h2>Feedback</h2>{[...c.comments].sort((a,b)=>a.created_at.localeCompare(b.created_at)).map(k=><div className="card" key={k.id}><div className="mut">{name(k.author)}</div>{k.text}</div>)}
+  <h2>Feedback</h2>{[...c.comments].sort((a,b)=>a.created_at.localeCompare(b.created_at)).map(k=><div className="card" key={k.id}><div className="mut">{name(k.author)}</div><div className="msg">{k.text}</div></div>)}
   <form className="row" onSubmit={async e=>{const {text}=formData(e),f=e.target;if(await run(sb.from('comments').insert({clip_id:c.id,text}).select('id')))f.reset()}}><input className="grow" name="text" required placeholder="00:08 - Replace the B-roll" aria-label="Comment"/><button>Post</button></form>
   <h2>Checklist</h2>{Object.entries(CHECK).map(([g,items])=><div className="card" key={g}><b>{g}</b>{items.map(t=><label className="ck" key={t}><input type="checkbox" checked={!!(checks[t]||(t==='Published URL added'&&c.url))} disabled={!owner&&(g.startsWith('Text')||t==='Final video approved'||t==='Published URL added')} onChange={e=>run(sb.from('checks').upsert({clip_id:c.id,item:t,done:e.target.checked}).select())}/>{t}</label>)}</div>)}
   {owner&&<p><button className="bad" onClick={async()=>{if(!sure)return setSure(true);if(await run(sb.from('clips').delete().eq('id',c.id).select('id')))go('clips')}}>{sure?'Tap again to delete':'Delete clip'}</button></p>}
@@ -110,7 +114,7 @@ export default function App(){
   <div className="row"><button onClick={()=>setMonth(new Date(y,m-1,1))}>Previous</button><b className="grow">{month.toLocaleString('en',{month:'long',year:'numeric'})}</b><button onClick={()=>setMonth(new Date(y,m+1,1))}>Next</button></div>
   <div className="cal">{[...Array(new Date(y,m,1).getDay())].map((_,i)=><div key={'b'+i}/>)}{[...Array(new Date(y,m+1,0).getDate())].map((_,i)=>{const d=iso(new Date(y,m,i+1));return <button key={d} className={d===day?'sel':''} onClick={()=>setDay(day===d?'':d)}>{i+1}<br/>{mine.some(x=>x.pub===d)?'•':'\u00a0'}</button>})}</div>
   {day?sec(day,mine.filter(x=>x.pub===day))||<p className="mut">Nothing planned.</p>:<>{sec('Overdue',mine.filter(late))}{sec('Planned',mine.filter(x=>x.status<7&&!late(x)&&(x.pub||x.status>4)))}{sec('Published',mine.filter(x=>x.status===7))}</>}</>}
- else if(view==='team')page=<><h1>Team</h1>{team.map(t=>{const a=mine.filter(x=>x.editor===t.id&&x.status<7);return <div className="card row" key={t.id}><Av id={t.id}/><span className="grow"><b>{t.name}</b><div className="mut">{t.role}{(owner||t.id===me)&&` · ${a.length} active`}</div>{a.map(x=><div className="mut" key={x.id}>{x.title}: {S[x.status]}</div>)}</span></div>})}{owner&&<Invite/>}<button onClick={signOut}>Sign out</button></>;
+ else if(view==='team')page=<><h1>Team</h1>{team.map(t=>{const a=mine.filter(x=>x.editor===t.id&&x.status<7);return <div className="card row" key={t.id}><Av id={t.id}/><span className="grow"><b>{t.name}</b><div className="mut">{t.role}{(owner||t.id===me)&&` · ${a.length} active`}</div>{a.map(x=><div className="mut" key={x.id}>{x.title}: {S[x.status]}</div>)}</span>{(owner?t.id!==me:t.id===me)&&<button onClick={async()=>{if(sure!==t.id)return setSure(t.id);setSure(false);await run(sb.rpc('remove_member',{u:t.id}))}}>{sure===t.id?'Confirm':t.id===me?'Leave':'Remove'}</button>}</div>})}{owner&&<Invite/>}<Install/><button onClick={signOut}>Sign out</button></>;
  else if(view==='play')page=<><button onClick={()=>go('home')}>Back</button><h1>Editing playbook</h1>{Object.entries(PLAY).map(([t,a])=><div className="card" key={t}><b>{t}</b><ul>{a.map(x=><li key={x}>{x}</li>)}</ul></div>)}</>;
  else page=<p>This clip is no longer available.</p>;
  return <><main>{Object.keys(here).some(id=>id!==me)&&<div className="mut">Online now: {Object.keys(here).filter(id=>id!==me).map(name).join(', ')}</div>}{page}</main>{toast}<Assistant data={data} mine={mine} owner={owner} S={S} CHECK={CHECK} run={run} raised={view==='clip'}/><nav>{Object.entries(ICON).map(([v,d])=>{const on=view===v||(v==='clips'&&view==='clip'),t=v[0].toUpperCase()+v.slice(1);return <button key={v} aria-label={t} className={on?'on':''} onClick={()=>go(v)}><svg viewBox="0 0 24 24"><path d={d}/></svg>{on&&t}</button>})}</nav></>;
