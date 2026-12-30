@@ -8,16 +8,6 @@ create policy f_add on storage.objects for insert to authenticated with check(bu
  and (((storage.foldername(name))[2]='campaigns' and is_owner()) or exists(select 1 from public.clips c where c.id::text=(storage.foldername(name))[3])));
 create policy f_del on storage.objects for delete to authenticated using(bucket_id='files' and (storage.foldername(name))[1]=my_team()::text and is_owner());
 
-create table if not exists ai_usage(team_id uuid, day date default current_date, n int not null default 0, primary key(team_id,day));
-alter table ai_usage enable row level security;
-create or replace function use_ai() returns boolean language plpgsql security definer set search_path=public as $$
-declare used int;
-begin
- if my_team() is null then return false; end if;
- insert into ai_usage(team_id,n) values(my_team(),1) on conflict(team_id,day) do update set n=ai_usage.n+1 returning n into used;
- return used<=60;
-end$$;
-
 create or replace function remove_member(u uuid) returns void language plpgsql security definer set search_path=public as $$
 declare t uuid:=my_team();
 begin

@@ -1,10 +1,10 @@
-import {useEffect,useState,useRef} from 'react';
+import {useEffect,useState,useRef,lazy,Suspense} from 'react';
 import {sb} from './supabase';
 import Campaign from './Campaign';
-import Assistant from './Assistant';
 import Invite from './Invite';
-import Files from './Files';
 import Install from './Install';
+// Loaded only when first needed, so the app opens sooner.
+const Assistant=lazy(()=>import('./Assistant')),Files=lazy(()=>import('./Files'));
 // Keep an invite from the link while Google sign-in redirects away and back.
 try{const i=new URLSearchParams(location.search).get('invite');if(i)localStorage.setItem('invite',i)}catch{}
 const S=['Idea','Selected','Editing','Ready for review','Revision','Approved','Scheduled','Published'];
@@ -21,7 +21,7 @@ const Field=({label,...p})=><label>{label}<input {...p}/></label>;
 export default function App(){
  const [me,setMe]=useState(null),[data,setData]=useState({clips:[],team:[]}),[view,setView]=useState('home'),[cur,setCur]=useState(null),[msg,setMsg]=useState('');
  const [tab,setTab]=useState(''),[month,setMonth]=useState(new Date()),[day,setDay]=useState(''),[camp,setCamp]=useState(''),[q,setQ]=useState(''),[revise,setRevise]=useState(false),[sure,setSure]=useState(false),[here,setHere]=useState({}),presence=useRef(null);
- const [ready,setReady]=useState(false),[err,setErr]=useState(''),[busy,setBusy]=useState(false);
+ const [ready,setReady]=useState(false),[err,setErr]=useState(''),[busy,setBusy]=useState(false),[saving,setSaving]=useState(0),timer=useRef(null),[part,setPart]=useState('video');
  const {clips,team,campaigns=[]}=data,tid=team.find(t=>t.id===me)?.team_id;
  useEffect(()=>{if(!sb)return;sb.auth.getSession().then(r=>setMe(r.data.session?.user.id||''));
   const {data:a}=sb.auth.onAuthStateChange((_,s)=>setMe(s?.user.id||''));return()=>a.subscription.unsubscribe()},[]);
@@ -31,21 +31,23 @@ export default function App(){
   if(!error||/Invite|already/.test(error.message))try{localStorage.removeItem('invite')}catch{}
  }
  async function load(){
-  const [p,c]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)')]);
+  const [p,c,k]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)'),sb.from('campaigns').select('*').order('name')]);
   const bad=p.error||c.error;
   if(bad){const why=navigator.onLine?'Couldn’t load your data: '+bad.message:'Couldn’t load your data: this device is offline.';setErr(why);setMsg(why);return}
   setErr('');setMsg(m=>m.startsWith('Couldn’t load')?'':m);
-  const k=await sb.from('campaigns').select('*').order('name');if(k.error)setMsg('Campaigns are not set up yet. Run campaigns.sql in Supabase.');
+  if(k.error)setMsg('Campaigns are not set up yet. Run campaigns.sql in Supabase.');
   const next={team:p.data,clips:c.data,campaigns:k.data||[]};setData(next);setReady(true);
   try{localStorage.setItem('cb:'+me,JSON.stringify(next))}catch{}
  }
+ // Saves and live updates share one timer, so a change reloads the data once.
+ const refresh=()=>{clearTimeout(timer.current);timer.current=setTimeout(load,400)};
  useEffect(()=>{setReady(false);setErr('');if(!me){setData({clips:[],team:[]});return}
   try{const x=JSON.parse(localStorage.getItem('cb:'+me));if(x)setData(x)}catch{}
   let code=null;try{code=localStorage.getItem('invite')}catch{}
-  enter(code).then(load);let t;const later=()=>{clearTimeout(t);t=setTimeout(load,300)};
+  enter(code).then(load);const later=refresh;
   const ch=sb.channel('all').on('postgres_changes',{event:'*',schema:'public'},later).subscribe(s=>s==='SUBSCRIBED'&&later());
-  const poll=setInterval(load,60000);addEventListener('online',later);document.addEventListener('visibilitychange',later);
-  return()=>{sb.removeChannel(ch);clearInterval(poll);clearTimeout(t);removeEventListener('online',later);document.removeEventListener('visibilitychange',later)}},[me]);
+  const poll=setInterval(load,180000);addEventListener('online',later);document.addEventListener('visibilitychange',later);
+  return()=>{sb.removeChannel(ch);clearInterval(poll);clearTimeout(timer.current);removeEventListener('online',later);document.removeEventListener('visibilitychange',later)}},[me]);
 
  useEffect(()=>{if(!me||!tid)return;const ch=sb.channel('here:'+tid,{config:{presence:{key:me}}});presence.current=ch;
   ch.on('presence',{event:'sync'},()=>setHere({...ch.presenceState()})).subscribe(s=>s==='SUBSCRIBED'&&ch.track({clip:null}));return()=>{presence.current=null;sb.removeChannel(ch)}},[me,tid]);
@@ -67,14 +69,18 @@ export default function App(){
 
  async function run(query){
   if(!navigator.onLine){setMsg('You are offline, so this was not saved.');return false}
-  const {data:d,error}=await query;
+  setSaving(n=>n+1);const {data:d,error}=await query;setSaving(n=>n-1);
   const bad=error||(Array.isArray(d)&&!d.length);
   setMsg(!bad?'':!error||error.message==='CONFLICT'?'Not saved: this clip changed or is no longer yours. Reopen it and redo your change.':'Not saved: '+error.message);
-  await load();return !bad;
+  refresh();return !bad;
  }
- const patch=(c,v,d)=>{for(const k of ['deadline','pub','editor'])if(d[k]==='')d[k]=null;return run(sb.from('clips').update(d).eq('id',c.id).eq('version',v).select('id'))};
+ const patch=(c,v,d)=>{for(const k of ['deadline','pub','editor'])if(d[k]==='')d[k]=null;const merge=row=>setData(s=>({...s,clips:s.clips.map(x=>x.id===c.id?{...x,...row}:x)}));
+  if(navigator.onLine)merge(d);
+  return run(fresh(sb.from('clips').update(d).eq('id',c.id).eq('version',v).select('*'))).then(ok=>{if(!ok)load();return ok});};
+ // The saved row carries the new version number, so the next edit does not conflict.
+ const fresh=q=>q.then(r=>{const row=r.data?.[0];if(row)setData(s=>({...s,clips:s.clips.map(x=>x.id===row.id?{...x,...row}:x)}));return r});
  const go=v=>{setView(v);setRevise(false);setSure(false);scrollTo(0,0)};
- const open=id=>{setCur(id);go('clip')};
+ const open=id=>{setCur(id);setPart('video');go('clip')};
  const Av=({id})=><span className="av" title={name(id)}>{id?name(id).split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase():'?'}</span>;
  const bar=c=><><div className="row mut"><span className="grow">{S[c.status]}</span>{Math.round(c.status/7*100)}%</div><div className="bar"><i style={{width:c.status/7*100+'%'}}/></div></>;
  const card=c=><button key={c.id} className="card tap" onClick={()=>open(c.id)}><b>{c.title}</b><div className="mut">{c.creator||'No creator'}{c.deadline&&' · due '+c.deadline}</div>{late(c)&&<b className="bad mut">Overdue </b>}{c.priority==='High'&&<b className="bad mut">● High priority</b>}<div><Av id={c.editor}/> <span className="mut">{c.checks.filter(k=>k.done).length}/{Object.values(CHECK).flat().length} checks</span></div><p className="mut">{NEXT[c.status]}</p>{bar(c)}</button>;
@@ -89,10 +95,11 @@ export default function App(){
   page=<><div className="row"><div className="grow mut">Hello, {user.name}</div>{owner&&<button className="round" aria-label="Add clip" onClick={()=>{go('clips');setTimeout(()=>{const d=document.querySelector('details');if(d)d.open=true})}}>+</button>}</div>
   <h1>You have<br/>{act.length} active clip{act.length!==1&&'s'}</h1><div className="card row"><span className="grow">{team.map(t=><Av key={t.id} id={t.id}/>)}</span><button onClick={()=>go('play')}>Playbook</button></div>
   <div className="banner">{due?due+' due today or overdue':'Nothing due today'}</div>
+  {(()=>{const turn=act.filter(x=>owner?[0,3,5,6].includes(x.status):[1,2,4].includes(x.status)).sort((a,b)=>rank(a)-rank(b));return turn.length>0&&<><h2>Your turn ({turn.length})</h2>{turn.slice(0,3).map(x=><button key={x.id} className="card tap" onClick={()=>open(x.id)}><b>{x.title}</b><div className="mut">{NEXT[x.status].replace(/^\w+: /,'')}</div></button>)}<h2>All clips</h2></>})()}
   <div className="pills">{[['','All'],[2,'Editing'],[3,'For review'],[5,'Approved'],[7,'Published']].map(([k,t])=><button key={t} className={tab===k?'on':''} onClick={()=>setTab(k)}>{t} {k===''?act.length:scoped.filter(x=>x.status===k).length}</button>)}</div>
   {list((tab===''?act:scoped.filter(x=>x.status===tab)).sort((a,b)=>rank(a)-rank(b)))}
   <h2>Campaigns</h2><Campaign campaigns={campaigns} value={camp} onChange={setCamp} clips={scoped} owner={owner} late={late} save={d=>run(sb.from('campaigns').upsert(d).select())}/>
-  {camp&&campaigns.find(x=>x.id===camp)&&<Files key={camp} title="Rules and requirements" folder={`${user.team_id}/campaigns/${camp}`} accept=".pdf,.txt,.md,image/*" add={owner} owner={owner}/>}</>}
+  {camp&&campaigns.find(x=>x.id===camp)&&<Suspense fallback={null}><Files key={camp} title="Rules and requirements" folder={`${user.team_id}/campaigns/${camp}`} accept=".pdf,.txt,.md,image/*" add={owner} owner={owner}/></Suspense>}</>}
  else if(view==='clips')page=<><h1>Clips</h1>{owner&&<details className="card"><summary>+ New clip</summary><form onSubmit={async e=>{const d=formData(e),f=e.target;d.editor||=null;d.deadline||=null;if('campaign_id' in d)d.campaign_id||=null;if(await run(sb.from('clips').insert(d).select('id')))f.reset()}}><Field label="Clip title" name="title" required/><Field label="Creator" name="creator"/><Field label="Source video link" name="source"/>{campSelect(camp)}{editorSelect()}<Field label="Deadline" name="deadline" type="date"/><button className="pri">Add clip</button></form></details>}<input type="search" placeholder="Search title or creator" aria-label="Search clips" value={q} onChange={e=>setQ(e.target.value)}/><p/>{list(mine.filter(x=>(x.title+' '+(x.creator||'')).toLowerCase().includes(q.toLowerCase())))}</>;
  else if(view==='clip'&&c){const move=(owner?[1,2,3,5,3,6,7]:{1:2,2:3,4:3})[c.status],checks=Object.fromEntries(c.checks.map(k=>[k.item,k.done]));
   const setStatus=s=>s===4?setRevise(true):patch(c,c.version,{status:s});
@@ -100,11 +107,12 @@ export default function App(){
   <div>Creator: {c.creator||'Not added'}</div><div>Editor: {name(c.editor)}</div>{[['Source',c.source],['Final video',c.final],['Published',c.url]].map(([t,u])=><div key={t} className="grow">{t}: {safe(u)?<a href={u} target="_blank" rel="noopener">Open</a>:u||'Not added'}</div>)}</div>
   <label>Status<select value={c.status} onChange={e=>setStatus(+e.target.value)}>{S.map((s,i)=>(owner||i===c.status||(c.status>0&&c.status<5&&(i===2||i===3)))&&<option key={s} value={i}>{s}</option>)}</select></label>
   {revise&&<form className="card" onSubmit={async e=>{const {text}=formData(e);if(await run(sb.rpc('request_revision',{clip:c.id,note:text,v:c.version})))setRevise(false)}}><label>What needs to change?<textarea name="text" required/></label><button className="pri">Send for revision</button></form>}
-  <Files key={'f'+c.id} title="Video" folder={`${c.team_id}/clips/${c.id}`} accept="video/*" add owner={owner} clip={c.id} onDone={load}/>
-  <EditForm key={c.id} clip={c} owner={owner} patch={patch} editorSelect={editorSelect} campSelect={campSelect}/>
-  <h2>Feedback</h2>{[...c.comments].sort((a,b)=>a.created_at.localeCompare(b.created_at)).map(k=><div className="card" key={k.id}><div className="mut">{name(k.author)}</div><div className="msg">{k.text}</div></div>)}
-  <form className="row" onSubmit={async e=>{const {text}=formData(e),f=e.target;if(await run(sb.from('comments').insert({clip_id:c.id,text}).select('id')))f.reset()}}><input className="grow" name="text" required placeholder="00:08 - Replace the B-roll" aria-label="Comment"/><button>Post</button></form>
-  <h2>Checklist</h2>{Object.entries(CHECK).map(([g,items])=><div className="card" key={g}><b>{g}</b>{items.map(t=><label className="ck" key={t}><input type="checkbox" checked={!!(checks[t]||(t==='Published URL added'&&c.url))} disabled={!owner&&(g.startsWith('Text')||t==='Final video approved'||t==='Published URL added')} onChange={e=>run(sb.from('checks').upsert({clip_id:c.id,item:t,done:e.target.checked}).select())}/>{t}</label>)}</div>)}
+  <div className="pills tabs">{[['video','Video'],['feedback','Feedback ('+c.comments.length+')'],['checks','Checklist']].map(([k,t])=><button key={k} className={part===k?'on':''} aria-pressed={part===k} onClick={()=>setPart(k)}>{t}</button>)}</div>
+  <div hidden={part!=='video'}><Suspense fallback={<p>Loading…</p>}><Files key={'f'+c.id} title="Video" folder={`${c.team_id}/clips/${c.id}`} accept="video/*" add owner={owner} clip={c.id} onDone={load}/></Suspense>
+  <EditForm key={c.id} clip={c} owner={owner} patch={patch} editorSelect={editorSelect} campSelect={campSelect}/></div>
+  <div hidden={part!=='feedback'}>{[...c.comments].sort((a,b)=>a.created_at.localeCompare(b.created_at)).map(k=><div className="card" key={k.id}><div className="mut">{name(k.author)}</div><div className="msg">{k.text}</div></div>)}
+  <form className="row" onSubmit={async e=>{const {text}=formData(e),f=e.target;if(await run(sb.from('comments').insert({clip_id:c.id,text}).select('id')))f.reset()}}><input className="grow" name="text" required placeholder="00:08 - Replace the B-roll" aria-label="Comment"/><button>Post</button></form></div>
+  <div hidden={part!=='checks'}>{Object.entries(CHECK).map(([g,items])=><div className="card" key={g}><b>{g}</b>{items.map(t=><label className="ck" key={t}><input type="checkbox" checked={!!(checks[t]||(t==='Published URL added'&&c.url))} disabled={!owner&&(g.startsWith('Text')||t==='Final video approved'||t==='Published URL added')} onChange={e=>{const row={clip_id:c.id,item:t,done:e.target.checked};setData(d=>({...d,clips:d.clips.map(x=>x.id===c.id?{...x,checks:[...x.checks.filter(k=>k.item!==t),row]}:x)}));run(sb.from('checks').upsert(row).select()).then(ok=>ok||load())}}/>{t}</label>)}</div>)}</div>
   {owner&&<p><button className="bad" onClick={async()=>{if(!sure)return setSure(true);if(await run(sb.from('clips').delete().eq('id',c.id).select('id')))go('clips')}}>{sure?'Tap again to delete':'Delete clip'}</button></p>}
   {move!==undefined&&<button className="pri act" onClick={()=>setStatus(move)}>Move to {S[move]}</button>}</>}
  else if(view==='calendar'){const y=month.getFullYear(),m=month.getMonth(),now=day?new Date(day+'T00:00'):new Date();
@@ -117,7 +125,7 @@ export default function App(){
  else if(view==='team')page=<><h1>Team</h1>{team.map(t=>{const a=mine.filter(x=>x.editor===t.id&&x.status<7);return <div className="card row" key={t.id}><Av id={t.id}/><span className="grow"><b>{t.name}</b><div className="mut">{t.role}{(owner||t.id===me)&&` · ${a.length} active`}</div>{a.map(x=><div className="mut" key={x.id}>{x.title}: {S[x.status]}</div>)}</span>{(owner?t.id!==me:t.id===me)&&<button onClick={async()=>{if(sure!==t.id)return setSure(t.id);setSure(false);await run(sb.rpc('remove_member',{u:t.id}))}}>{sure===t.id?'Confirm':t.id===me?'Leave':'Remove'}</button>}</div>})}{owner&&<Invite/>}<Install/><button onClick={signOut}>Sign out</button></>;
  else if(view==='play')page=<><button onClick={()=>go('home')}>Back</button><h1>Editing playbook</h1>{Object.entries(PLAY).map(([t,a])=><div className="card" key={t}><b>{t}</b><ul>{a.map(x=><li key={x}>{x}</li>)}</ul></div>)}</>;
  else page=<p>This clip is no longer available.</p>;
- return <><main>{Object.keys(here).some(id=>id!==me)&&<div className="mut">Online now: {Object.keys(here).filter(id=>id!==me).map(name).join(', ')}</div>}{page}</main>{toast}<Assistant data={data} mine={mine} owner={owner} S={S} CHECK={CHECK} run={run} raised={view==='clip'}/><nav>{Object.entries(ICON).map(([v,d])=>{const on=view===v||(v==='clips'&&view==='clip'),t=v[0].toUpperCase()+v.slice(1);return <button key={v} aria-label={t} className={on?'on':''} onClick={()=>go(v)}><svg viewBox="0 0 24 24"><path d={d}/></svg>{on&&t}</button>})}</nav></>;
+ return <Suspense fallback={<main>Loading…</main>}><main>{Object.keys(here).some(id=>id!==me)&&<div className="mut">Online now: {Object.keys(here).filter(id=>id!==me).map(name).join(', ')}</div>}{page}</main>{saving>0&&<div className="saving" role="status">Saving…</div>}{toast}<Suspense fallback={null}><Assistant data={data} mine={mine} owner={owner} S={S} CHECK={CHECK} run={run} raised={view==='clip'} openClip={open}/></Suspense><nav>{Object.entries(ICON).map(([v,d])=>{const on=view===v||(v==='clips'&&view==='clip'),t=v[0].toUpperCase()+v.slice(1);return <button key={v} aria-label={t} className={on?'on':''} onClick={()=>go(v)}><svg viewBox="0 0 24 24"><path d={d}/></svg>{on&&t}</button>})}</nav></Suspense>;
 }
 
 // Keeps the version the person started editing from, so a newer remote change is never overwritten.

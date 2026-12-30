@@ -33,3 +33,8 @@ nav svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2}
 .sheet{position:fixed;left:8px;right:8px;bottom:8px;max-width:600px;margin:auto;max-height:75vh;display:flex;flex-direction:column;gap:8px;z-index:9}
 .chat{overflow:auto;min-height:60px}.msg{margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere}.msg.user{text-align:right;font-weight:600}
 [hidden]{display:none!important}
+.tabs{position:sticky;top:env(safe-area-inset-top,0px);background:var(--bg);z-index:4;padding-top:8px}.tabs button{flex:1}
+.suggest{width:100%;height:56px;border:0}
+@media(max-width:600px){.sheet{left:0;right:0;bottom:0;height:88vh;max-height:88vh;border-radius:20px 20px 0 0}.chat{flex:1}}
+.badge{position:absolute;top:-4px;right:-4px;min-width:22px;height:22px;border-radius:11px;background:var(--bad);color:var(--card);font-size:12px;line-height:22px}
+.saving{position:fixed;top:calc(env(safe-area-inset-top,0px) + 8px);right:10px;background:var(--acc);color:var(--on);border-radius:20px;padding:4px 14px;font-size:13px;z-index:10}
