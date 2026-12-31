@@ -215,6 +215,10 @@ summary{cursor:pointer;font-weight:600;min-height:36px}
 .file-name{font-size:14px;min-width:120px}
 .file-actions{flex-wrap:nowrap;gap:6px}
 .file-actions .small-btn{min-height:34px;padding:3px 10px;font-size:12px}
+.file-item+.file-item{border-top:1px solid var(--line)}
+.file-item .file-row{border-top:0}
+.file-player{margin:0 0 12px}
+.file-player video{display:block;width:100%;max-height:360px;border-radius:var(--radius-sm);background:#000}
 .file-add{display:flex;flex-direction:column;gap:4px;margin:10px 0 0}
 .file-add input{padding:6px;font-size:14px}
 .files-note{margin:8px 0 0}

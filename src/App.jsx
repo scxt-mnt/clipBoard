@@ -1,5 +1,6 @@
 import {useEffect,useState,useRef,lazy,Suspense,useMemo,useCallback,useDeferredValue,memo} from 'react';
 import {sb} from './supabase';
+import {diag} from './diag';
 import Campaign from './Campaign';
 import Invite from './Invite';
 import Install from './Install';
@@ -66,17 +67,18 @@ export default function App(){
   // Coalesce overlapping triggers (Realtime + poll + save + focus) into one in-flight load plus at most one follow-up.
   if(loadBusy.current){loadQueued.current=true;return true}
   loadBusy.current=true;
-  const seq=++loadSeq.current;
+  const seq=++loadSeq.current,t0=performance.now();
   try{
    let p,c,k;
    try{[p,c,k]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)'),sb.from('campaigns').select('*').order('name')]);}
    catch(e){p=c=k={error:{message:e?.message||'network error'}};}
    if(seq!==loadSeq.current||meRef.current!==me||!alive.current)return false;
    const bad=p.error||c.error;
-   if(bad){const why=navigator.onLine?'Couldn’t load your data: '+bad.message:'Couldn’t load your data: this device is offline.';setErr(why);setMsg(why);return false}
+   if(bad){diag('load_failed',{online:navigator.onLine,ms:Math.round(performance.now()-t0)});const why=navigator.onLine?'Couldn’t load your data: '+bad.message:'Couldn’t load your data: this device is offline.';setErr(why);setMsg(why);return false}
    setErr('');setMsg(m=>m.startsWith('Couldn’t load')?'':m);
    if(k.error)setMsg('Campaigns are not set up yet. Run campaigns.sql in Supabase.');
    const next={team:p.data||[],clips:c.data||[],campaigns:k.data||[]};setData(next);setReady(true);
+   const ms=Math.round(performance.now()-t0);if(ms>3000)diag('slow_load',{ms,clips:next.clips.length});
    try{localStorage.setItem('cb:'+me,JSON.stringify(next))}catch{}
    return true;
   }finally{

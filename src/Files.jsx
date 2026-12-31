@@ -1,11 +1,26 @@
 import {useEffect,useRef,useState} from 'react';
 import {sb} from './supabase';
 import {postJson} from './api';
+const isVideo=f=>/^video\//.test(f?.metadata?.mimetype||'')||/\.(mp4|m4v|mov|webm|ogv|ogg)$/i.test(f?.name||'');
 export default function Files({folder,title,hint,empty='No files yet.',accept,add,owner,clip,onDone,onReviewed,maxFiles,maxMb}){
- const [files,setFiles]=useState([]),[note,setNote]=useState(''),[busy,setBusy]=useState(false),[sure,setSure]=useState('');
+ const [files,setFiles]=useState([]),[note,setNote]=useState(''),[busy,setBusy]=useState(false),[sure,setSure]=useState(''),[playing,setPlaying]=useState(null),[playBusy,setPlayBusy]=useState('');
  const alive=useRef(true),reviewCtl=useRef(null);
  const box=()=>sb.storage.from('files');
  useEffect(()=>{alive.current=true;return()=>{alive.current=false;reviewCtl.current?.abort()}},[]);
+ useEffect(()=>{setPlaying(null);setPlayBusy('')},[folder]);
+ // Videos are private in storage, so playing one uses a short-lived signed URL.
+ const play=async f=>{
+  if(playing?.name===f.name)return setPlaying(null);
+  setPlayBusy(f.name);
+  try{
+   const {data,error}=await box().createSignedUrl(`${folder}/${f.name}`,3600);
+   if(error)throw error;
+   if(!alive.current)return;
+   if(!data?.signedUrl)throw new Error('No playable link was returned.');
+   setPlaying({name:f.name,url:data.signedUrl});
+  }catch(e){if(alive.current)setNote('Could not play this video: '+(e?.message||'try again.'))}
+  finally{if(alive.current)setPlayBusy('')}
+ };
  const load=async()=>{
   try{const {data,error}=await box().list(folder,{sortBy:{column:'created_at',order:'desc'}});if(!alive.current)return;if(error)setNote(error.message);else setFiles(data||[])}
   catch(e){if(alive.current)setNote('Could not load files: '+(e?.message||'try again.'))}
@@ -41,7 +56,7 @@ export default function Files({folder,title,hint,empty='No files yet.',accept,ad
  };
  const remove=async n=>{
   if(sure!==n)return setSure(n);
-  setSure('');setBusy(true);
+  setSure('');setBusy(true);if(playing?.name===n)setPlaying(null);
   try{const {error}=await box().remove([`${folder}/${n}`]);if(error)setNote('Delete failed: '+error.message);else{setNote('Deleted.');await load()}}
   catch(e){if(alive.current)setNote('Delete failed: '+(e?.message||'try again.'))}
   finally{if(alive.current)setBusy(false)}
@@ -50,7 +65,15 @@ export default function Files({folder,title,hint,empty='No files yet.',accept,ad
  return <section className="card files" aria-busy={busy}>
   <div className="row files-head"><b className="grow">{title}</b>{files.length>0&&<span className="mut">{files.length}{maxFiles?` / ${maxFiles}`:''} file{files.length!==1?'s':''}</span>}</div>
   {hint&&<p className="mut files-hint">{hint}</p>}
-  {files.length===0?<p className="mut file-empty">{empty}</p>:<div className="file-list">{files.map(f=><div className="file-row" key={f.name}><span className="grow file-name">{f.name.replace(/^\d+-/,'')}</span><div className="row file-actions"><button type="button" className="small-btn" onClick={()=>download(f.name)}>Download</button>{clip&&<button type="button" className="small-btn" disabled={busy} onClick={()=>review(`${folder}/${f.name}`)}>AI review</button>}{owner&&<button type="button" className="small-btn danger-ghost" disabled={busy} onClick={()=>remove(f.name)}>{sure===f.name?'Confirm delete':'Delete'}</button>}</div></div>)}</div>}
+  {files.length===0?<p className="mut file-empty">{empty}</p>:<div className="file-list">{files.map(f=>{const vid=isVideo(f),on=playing?.name===f.name,label=f.name.replace(/^\d+-/,'');return <div className="file-item" key={f.name}>
+   <div className="file-row"><span className="grow file-name">{label}</span><div className="row file-actions">
+    {vid&&<button type="button" className="small-btn" disabled={playBusy===f.name} aria-expanded={on} onClick={()=>play(f)}>{playBusy===f.name?'Loading…':on?'Hide':'Play'}</button>}
+    <button type="button" className="small-btn" onClick={()=>download(f.name)}>Download</button>
+    {clip&&<button type="button" className="small-btn" disabled={busy} onClick={()=>review(`${folder}/${f.name}`)}>AI review</button>}
+    {owner&&<button type="button" className="small-btn danger-ghost" disabled={busy} onClick={()=>remove(f.name)}>{sure===f.name?'Confirm delete':'Delete'}</button>}
+   </div></div>
+   {on&&<div className="file-player"><video controls playsInline preload="metadata" src={playing.url} aria-label={'Video preview: '+label} onError={()=>setNote('This video could not be played in the browser. Download it to view it, or upload an MP4 (H.264) file.')}/></div>}
+  </div>})}</div>}
   {add&&!full&&<label className="file-add"><span>{accept?.startsWith('video')?'Upload video':'Upload file'}</span><input type="file" accept={accept} disabled={busy} onChange={upload}/></label>}
   {add&&full&&<p className="mut files-note">Maximum of {maxFiles} files reached. Delete one to upload another.</p>}
   {note&&<p className="mut files-note" role="status">{note}</p>}

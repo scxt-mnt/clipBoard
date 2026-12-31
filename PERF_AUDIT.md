@@ -657,3 +657,77 @@ Benchmark: `bench-api.mjs` (temp, outside repo) runs the `HEAD` baseline handler
 - No CI workflow file; `npm test` + `npm run build` must be run locally or added to the deploy pipeline.
 - Tests cover handler behavior against mocks, not live RLS policies or real model output quality.
 - `test/helpers.mjs` is discovered by `node --test` as a (passing, empty) test file because it lives in `test/`; harmless but it adds one entry to the test count.
+
+---
+
+## Batch 7 — Observability & Diagnostics
+
+**Status:** COMPLETED (structured server logs verified locally; client diagnostics wired into the preview build, not shipped to a remote log sink)
+
+### Problems discovered
+
+- Serverless handlers logged ad-hoc strings or nothing: provider failures were `console.error(model, status)`, unhandled errors were `console.error(e)` (which can include request URLs or provider text), and there was no request id, duration, or consistent category to correlate a failed review/chat/research request with its upstream steps.
+- Client-side failures (render crash, unhandled promise rejection, slow workspace load, offline/online transitions) were invisible: the error boundary only wrote to the console and no timing for slow loads was recorded.
+
+### Root causes
+
+- No shared logging utility or timing instrumentation on the server.
+- No client diagnostics module; `App.load` did not measure or report duration.
+
+### Changes implemented
+
+1. **Structured server logging (`lib/log.js`, new — outside `api/` so it is not deployed as a function)**
+   - `requestId(req)` reuses `x-vercel-id` / `x-request-id` when present, otherwise generates a short id.
+   - `logEvent(level,event,fields)` emits one JSON line `{ts,level,event,...}` to `console.log/warn/error`.
+   - `tracker(event,req,extra)` returns `info/warn/error/done` helpers; every line carries `rid`, elapsed `ms`, and the event name. Only short metadata is passed: status codes, model names, step durations, counts, error class names. Tokens, questions, prompts, clip text and response bodies are never logged.
+2. **Handler instrumentation**
+   - `api/chat.js`: `chat` tracker with `rid`; logs `auth_failed`, `provider_http` (model + status), `provider_failed` (model + error name), final `done` with status/model/attempt, unhandled error class only.
+   - `api/research.js`: `research` tracker; logs `auth_failed`, `model_http`, `model_empty`, `model_failed`, final `done` with status/category.
+   - `api/review.js`: `review` tracker with clip id (already sent by the client; no user text); logs `role_parse`, `downloads` (main bytes, reference/doc counts, whether a ref was skipped), `model_ok`/`model_http`/`model_failed` per attempt, `checks_write` status, and final `done` with status/refs/checked/cleaned counts plus failure categories (`not_found`, `too_big`, `no_model`, `comment_write`, `error`).
+3. **Client diagnostics (`src/diag.js`, new)**
+   - `diag(event, data)` appends a bounded ring buffer entry (max 25) with a timestamp to memory and `sessionStorage` under `cb:diag`, and mirrors it with `console.warn('[clipboard]', …)`. Values are filtered to short scalars/arrays so no clip text, prompts or emails are stored.
+   - `recentDiag()` reads the session log for local troubleshooting.
+   - `watchErrors()` registers global `error`, `unhandledrejection`, `online` and `offline` listeners (idempotent).
+4. **Wiring**
+   - `src/main.jsx`: calls `watchErrors()` once; `ErrorBoundary.componentDidCatch` now records `render_error` with the sanitized message and the failing component name before the existing console error.
+   - `src/App.jsx`: `load()` measures duration; failures record `load_failed` with online flag and ms; loads over 3 s record `slow_load` with ms and clip count.
+
+### Files modified / added
+
+- `lib/log.js` (new)
+- `src/diag.js` (new)
+- `src/main.jsx`
+- `src/App.jsx`
+- `api/chat.js`
+- `api/research.js`
+- `api/review.js`
+- `PERF_AUDIT.md` (this report)
+
+### Performance comparison
+
+| Metric | Previous | New | Actual improvement | Regression |
+| --- | ---: | ---: | --- | --- |
+| Entry/app JS raw / gzip | 39.74 kB / 13.79 kB | 41.21 kB / 14.34 kB | diagnostics module bundled | +1.47 kB raw / +0.55 kB gzip |
+| Shared `api-*.js` raw / gzip | 1.17 kB / 0.66 kB | 1.17 kB / 0.67 kB | unchanged | +0.01 kB gzip (noise) |
+| Initial JS gzip (app + react + supabase) | 87.08 kB | 87.63 kB | — | +0.55 kB gzip (+0.6%) |
+| Server log line | ad-hoc text / none | one JSON line with `rid`, elapsed `ms`, event, category/status/model | request correlation across auth → download → model → write → cleanup | none |
+| Client error visibility | console only | bounded session ring buffer + console warning + global handlers | render errors, rejections and slow loads (>3 s) are diagnosable on-device | one `console.warn` per diagnostic event |
+
+### Reliability / operability improvements
+
+- Any failing AI request can now be traced by request id and step timing without logging user content or secrets.
+- Slow workspace loads and client crashes leave a small on-device trail (`sessionStorage['cb:diag']`, max 25 entries) that does not grow without bound.
+- Global rejection/error handlers do not prevent default browser behavior; they only record sanitized metadata.
+
+### Tests performed
+
+- `npm test` — 35/35 pass after instrumentation.
+- `npm run build` — pass (sizes above).
+- Direct handler invocation with a fake `x-vercel-id` produced: `{"ts":…,"level":"info","event":"chat","rid":"test-rid-1","ms":41,"msg":"done","status":200,"model":"gemini-3.5-flash-lite","attempt":0}` and the logged line did not contain the fake user message.
+- Preview regression (rebuilt later with feature work) confirms the client bundle loads; client diagnostic events are verified by code path and console inspection.
+
+### Remaining issues
+
+- No remote log sink or alerting (e.g., Vercel Log Drains/Sentry); logs are only in platform console output, and client diagnostics only live in `sessionStorage`.
+- Client diagnostics are not uploaded anywhere, so support relies on the user reading the console or session storage.
+- No sampling/rate limiting on client diagnostic warnings beyond the 25-entry buffer; repeated errors still emit repeated console warnings.
