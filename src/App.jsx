@@ -1,4 +1,4 @@
-import {useEffect,useState,useRef,lazy,Suspense} from 'react';
+import {useEffect,useState,useRef,lazy,Suspense,useMemo,useCallback,useDeferredValue,memo} from 'react';
 import {sb} from './supabase';
 import Campaign from './Campaign';
 import Invite from './Invite';
@@ -25,18 +25,32 @@ const readHash=()=>{
  return {view:VIEWS.includes(v)?v:'home',id:null};
 };
 const hashFor=(view,id)=>view==='home'?'#/':view==='clip'?'#/clip/'+encodeURIComponent(id):'#/'+view;
+const TOTAL_CHECKS=Object.values(CHECK).flat().length;
+// Cards only re-render when their own clip or the team changes, so filtering/searching a long list stays cheap.
+const ClipCard=memo(function ClipCard({c,team,onOpen}){
+ const done=c.checks.filter(k=>k.done).length,nm=c.editor?(team.find(t=>t.id===c.editor)?.name||'Unassigned'):'';
+ return <button type="button" className="card tap clip-card" onClick={()=>onOpen(c.id)}>
+  <span className="row clip-top"><b className="grow">{c.title}</b>{late(c)&&<span className="tag tag-bad">Overdue</span>}{c.priority==='High'&&<span className="tag">High</span>}</span>
+  <span className="mut clip-meta">{S[c.status]} · {c.creator||'No creator'}{c.deadline?' · Due '+c.deadline:''}</span>
+  <span className="row clip-foot"><span className="av" title={nm||'Unassigned'}>{c.editor?nm.split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase():'?'}</span><span className="mut grow">{c.editor?nm:'Unassigned'}</span><span className="mut">{done}/{TOTAL_CHECKS} checks</span></span>
+  <span className="bar" aria-hidden="true"><i style={{width:c.status/7*100+'%'}}/></span>
+ </button>;
+});
+const ClipList=memo(function ClipList({items,team,onOpen}){
+ return <div className="grid">{items.map(c=><ClipCard key={c.id} c={c} team={team} onOpen={onOpen}/>)}</div>;
+});
 
 export default function App(){
  const [me,setMe]=useState(null),[data,setData]=useState({clips:[],team:[]}),[view,setView]=useState(()=>readHash().view),[cur,setCur]=useState(()=>readHash().id),[msg,setMsg]=useState('');
  const back=useRef('home');
  const [tab,setTab]=useState(''),[month,setMonth]=useState(new Date()),[day,setDay]=useState(''),[camp,setCamp]=useState(''),[q,setQ]=useState(''),[revise,setRevise]=useState(false),[sure,setSure]=useState(false),[here,setHere]=useState({}),presence=useRef(null);
  const [ready,setReady]=useState(false),[err,setErr]=useState(''),[busy,setBusy]=useState(false),[saving,setSaving]=useState(0),timer=useRef(null),[part,setPart]=useState('video'),[newOpen,setNewOpen]=useState(false),toastTimer=useRef(null);
- const meRef=useRef(me),loadSeq=useRef(0),alive=useRef(true);
+ const meRef=useRef(me),loadSeq=useRef(0),alive=useRef(true),loadBusy=useRef(false),loadQueued=useRef(false),loadRef=useRef(null);
  useEffect(()=>{meRef.current=me},[me]);
  useEffect(()=>{alive.current=true;return()=>{alive.current=false;loadSeq.current++;clearTimeout(toastTimer.current)}},[]);
  // Brief confirmations clear themselves; errors stay until dismissed.
  const flash=(text,auto=0)=>{clearTimeout(toastTimer.current);setMsg(text);if(auto)toastTimer.current=setTimeout(()=>setMsg(''),auto)};
- const {clips,team,campaigns=[]}=data,tid=team.find(t=>t.id===me)?.team_id;
+ const {clips,team,campaigns=[]}=data,tid=team.find(t=>t.id===me)?.team_id,user=me?team.find(t=>t.id===me):undefined;
  useEffect(()=>{if(!sb)return;sb.auth.getSession().then(r=>setMe(r.data.session?.user.id||''));
   const {data:a}=sb.auth.onAuthStateChange((_,s)=>setMe(s?.user.id||''));return()=>a.subscription.unsubscribe()},[]);
  useEffect(()=>{const sync=()=>{const r=readHash();setView(r.view);if(r.view==='clip'){setCur(r.id);setPart('video')}setRevise(false);setSure(false);setNewOpen(false);scrollTo(0,0)};
@@ -49,19 +63,28 @@ export default function App(){
  }
  async function load(){
   if(!me)return false;
+  // Coalesce overlapping triggers (Realtime + poll + save + focus) into one in-flight load plus at most one follow-up.
+  if(loadBusy.current){loadQueued.current=true;return true}
+  loadBusy.current=true;
   const seq=++loadSeq.current;
-  let p,c,k;
-  try{[p,c,k]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)'),sb.from('campaigns').select('*').order('name')]);}
-  catch(e){p=c=k={error:{message:e?.message||'network error'}};}
-  if(seq!==loadSeq.current||meRef.current!==me||!alive.current)return false;
-  const bad=p.error||c.error;
-  if(bad){const why=navigator.onLine?'Couldn’t load your data: '+bad.message:'Couldn’t load your data: this device is offline.';setErr(why);setMsg(why);return false}
-  setErr('');setMsg(m=>m.startsWith('Couldn’t load')?'':m);
-  if(k.error)setMsg('Campaigns are not set up yet. Run campaigns.sql in Supabase.');
-  const next={team:p.data||[],clips:c.data||[],campaigns:k.data||[]};setData(next);setReady(true);
-  try{localStorage.setItem('cb:'+me,JSON.stringify(next))}catch{}
-  return true;
+  try{
+   let p,c,k;
+   try{[p,c,k]=await Promise.all([sb.from('profiles').select('*'),sb.from('clips').select('*,comments(*),checks(*)'),sb.from('campaigns').select('*').order('name')]);}
+   catch(e){p=c=k={error:{message:e?.message||'network error'}};}
+   if(seq!==loadSeq.current||meRef.current!==me||!alive.current)return false;
+   const bad=p.error||c.error;
+   if(bad){const why=navigator.onLine?'Couldn’t load your data: '+bad.message:'Couldn’t load your data: this device is offline.';setErr(why);setMsg(why);return false}
+   setErr('');setMsg(m=>m.startsWith('Couldn’t load')?'':m);
+   if(k.error)setMsg('Campaigns are not set up yet. Run campaigns.sql in Supabase.');
+   const next={team:p.data||[],clips:c.data||[],campaigns:k.data||[]};setData(next);setReady(true);
+   try{localStorage.setItem('cb:'+me,JSON.stringify(next))}catch{}
+   return true;
+  }finally{
+   loadBusy.current=false;
+   if(loadQueued.current&&alive.current){loadQueued.current=false;Promise.resolve().then(()=>loadRef.current?.())}
+  }
  }
+ loadRef.current=load;
  // Saves and live updates share one timer, so a change reloads the data once.
  const refresh=()=>{clearTimeout(timer.current);timer.current=setTimeout(()=>{load()},400)};
  useEffect(()=>{setReady(false);setErr('');if(!me){setData({clips:[],team:[]});return}
@@ -79,11 +102,37 @@ export default function App(){
   ch.on('presence',{event:'sync'},()=>setHere({...ch.presenceState()})).subscribe(s=>s==='SUBSCRIBED'&&ch.track({clip:null}));return()=>{presence.current=null;sb.removeChannel(ch)}},[me,tid]);
  useEffect(()=>{presence.current?.track({clip:view==='clip'?cur:null})},[view,cur]);
 
+ const owner=user?.role==='owner';
+ const mine=useMemo(()=>clips.filter(c=>owner||c.editor===me),[clips,owner,me]);
+ const scoped=useMemo(()=>camp?mine.filter(x=>x.campaign_id===camp):mine,[mine,camp]);
+ const go=useCallback((v,{id=null,replace=false}={})=>{
+  const now=readHash(),same=now.view===v&&(v!=='clip'||now.id===id),h=hashFor(v,id);
+  if(!same){if(replace)history.replaceState(null,'',h);else location.hash=h}
+  setView(v);if(v==='clip'&&id)setCur(id);
+  setRevise(false);setSure(false);setNewOpen(false);if(v==='clip')setPart('video');
+  scrollTo(0,0);
+ },[]);
+ const open=useCallback((id,from=view)=>{back.current=from==='clip'?'clips':from;go('clip',{id})},[view,go]);
+ // Keep typing instant: the input updates immediately, the long list filters in a deferred render.
+ const deferredQ=useDeferredValue(q);
+ const needle=deferredQ.trim().toLowerCase();
+ const found=useMemo(()=>needle?mine.filter(x=>(x.title+' '+(x.creator||'')).toLowerCase().includes(needle)):mine,[mine,needle]);
+ const today=iso(new Date());
+ const homeData=useMemo(()=>{
+  const act=scoped.filter(x=>x.status<7),due=act.filter(x=>late(x)||x.deadline===today||x.pub===today).length;
+  const rank=x=>(late(x)?0:10)+(x.priority==='High'?0:5)+(owner?[5,6,7,0,4,1,2,9]:[5,1,2,4,0,6,7,9])[x.status];
+  const turn=act.filter(x=>owner?[0,3,5,6].includes(x.status):[1,2,4].includes(x.status)).sort((a,b)=>rank(a)-rank(b));
+  const counts=Object.fromEntries([2,3,5,7].map(k=>[k,scoped.filter(x=>x.status===k).length]));
+  const items=[...(tab===''?scoped:scoped.filter(x=>x.status===tab))].sort((a,b)=>rank(a)-rank(b));
+  return {act,due,turn,counts,items};
+ },[scoped,tab,owner,today]);
+ const calData=useMemo(()=>({overdue:mine.filter(late),planned:mine.filter(x=>x.status<7&&!late(x)&&(x.pub||x.status>4)),published:mine.filter(x=>x.status===7),pubDates:new Set(mine.map(x=>x.pub).filter(Boolean))}),[mine,today]);
+ const dayClips=useMemo(()=>day?mine.filter(x=>x.pub===day):[],[mine,day]);
+
  if(!sb)return <main>Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, then rebuild.</main>;
  if(me===null)return <main>Loading…</main>;
  const toast=msg&&<div id="t" className={/^(Not saved|You are offline|Couldn|That didn)/.test(msg)?'err':''} role={/^(Not saved|You are offline|Couldn|That didn)/.test(msg)?'alert':'status'}><span className="grow">{msg}</span><button type="button" className="toast-x" aria-label="Dismiss message" onClick={()=>setMsg('')}>×</button></div>;
  if(!me)return <main className="gate"><h1>Clipboard</h1><p className="mut">Plan, edit and publish short clips with your team.</p><button className="pri" onClick={async()=>{try{const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin}});if(error)flash(error.message)}catch(e){flash('Could not sign in: '+(e?.message||'try again.'))}}}>Continue with Google</button><Install/>{toast}</main>;
- const user=team.find(t=>t.id===me);
  const signOut=async()=>{try{localStorage.removeItem('cb:'+me)}catch{}try{await sb.auth.signOut({scope:'local'})}catch(e){flash('Could not sign out: '+(e?.message||'try again.'));return}if(location.hash)history.replaceState(null,'',location.pathname+location.search);setCur(null);setView('home')};
  if(!user&&!ready)return <main className="gate">{err?<><h1>Can’t reach your workspace</h1><p role="alert">{err}</p><button className="pri" onClick={load}>Try again</button><button onClick={signOut}>Use another account</button></>:<p>Loading your workspace…</p>}</main>;
  if(!user){const setup=async(fn,args)=>{setBusy(true);setMsg('');try{const {error}=await sb.rpc(fn,args);if(error)setMsg('That didn’t work: '+error.message);else await load()}catch(e){setMsg('That didn’t work: '+(e?.message||'try again.'))}finally{setBusy(false)}};
@@ -91,7 +140,7 @@ export default function App(){
   <form className="card" onSubmit={e=>{const {name}=formData(e);setup('create_team',{team_name:name})}}><Field label="Team name" name="name" required maxLength={60} pattern=".*\S.*"/><button className="pri" disabled={busy}>Create team</button></form>
   <form className="card" onSubmit={e=>{const {code}=formData(e);setup('join_team',{c:code})}}><Field label="Invite code" name="code" required/><button disabled={busy}>Join team</button></form>
   <button onClick={signOut}>Use another account</button>{toast}</main>}
- const owner=user.role==='owner',mine=clips.filter(c=>owner||c.editor===me),name=id=>team.find(t=>t.id===id)?.name||'Unassigned';
+ const name=id=>team.find(t=>t.id===id)?.name||'Unassigned';
 
  async function run(query){
   if(!navigator.onLine){setMsg('You are offline, so this was not saved.');return false}
@@ -110,32 +159,13 @@ export default function App(){
   return run(fresh(sb.from('clips').update(d).eq('id',c.id).eq('version',v).select('*'))).then(ok=>{if(!ok)load();return ok});};
  // The saved row carries the new version number, so the next edit does not conflict.
  const fresh=q=>q.then(r=>{const row=r.data?.[0];if(row)setData(s=>({...s,clips:s.clips.map(x=>x.id===row.id?{...x,...row}:x)}));return r});
- const go=(v,{id=null,replace=false}={})=>{
-  const now=readHash(),same=now.view===v&&(v!=='clip'||now.id===id),h=hashFor(v,id);
-  if(!same){if(replace)history.replaceState(null,'',h);else location.hash=h}
-  setView(v);if(v==='clip'&&id)setCur(id);
-  setRevise(false);setSure(false);setNewOpen(false);if(v==='clip')setPart('video');
-  scrollTo(0,0);
- };
- const open=(id,from=view)=>{back.current=from==='clip'?'clips':from;go('clip',{id})};
  const Av=({id})=><span className="av" title={name(id)}>{id?name(id).split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase():'?'}</span>;
  const bar=c=><><div className="row mut"><span className="grow">{S[c.status]}</span>{Math.round(c.status/7*100)}%</div><div className="bar"><i style={{width:c.status/7*100+'%'}}/></div></>;
- const totalChecks=Object.values(CHECK).flat().length;
- const card=c=>{const done=c.checks.filter(k=>k.done).length;return <button key={c.id} type="button" className="card tap clip-card" onClick={()=>open(c.id)}>
-  <span className="row clip-top"><b className="grow">{c.title}</b>{late(c)&&<span className="tag tag-bad">Overdue</span>}{c.priority==='High'&&<span className="tag">High</span>}</span>
-  <span className="mut clip-meta">{S[c.status]} · {c.creator||'No creator'}{c.deadline?' · Due '+c.deadline:''}</span>
-  <span className="row clip-foot"><Av id={c.editor}/><span className="mut grow">{c.editor?name(c.editor):'Unassigned'}</span><span className="mut">{done}/{totalChecks} checks</span></span>
-  <span className="bar" aria-hidden="true"><i style={{width:c.status/7*100+'%'}}/></span>
- </button>};
- const list=(a,empty='No clips here.')=>a.length?<div className="grid">{a.map(card)}</div>:<p className="empty">{empty}</p>;
  const editorSelect=v=><label>Editor<select name="editor" defaultValue={v||''}><option value="">Unassigned</option>{team.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>;
  const c=clips.find(x=>x.id===cur);
- const scoped=camp?mine.filter(x=>x.campaign_id===camp):mine;
  const campSelect=v=>campaigns.length>0&&<label>Campaign<select name="campaign_id" defaultValue={v||''}><option value="">None</option>{campaigns.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select></label>;
  let page;
- if(view==='home'){const act=scoped.filter(x=>x.status<7),today=iso(new Date()),due=act.filter(x=>late(x)||x.deadline===today||x.pub===today).length;
-  const rank=x=>(late(x)?0:10)+(x.priority==='High'?0:5)+(owner?[5,6,7,0,4,1,2,9]:[5,1,2,4,0,6,7,9])[x.status];
-  const turn=act.filter(x=>owner?[0,3,5,6].includes(x.status):[1,2,4].includes(x.status)).sort((a,b)=>rank(a)-rank(b));
+ if(view==='home'){const {act,due,turn,counts,items}=homeData;
   const selected=campaigns.find(x=>x.id===camp);
   const addClip=()=>{go('clips');setNewOpen(true)};
   page=<>
@@ -144,17 +174,17 @@ export default function App(){
   <div className={'banner'+(due?'':' ok')}>{due?due+' due today or overdue':'Nothing due today'}</div>
   {turn.length>0&&<section><div className="section-head"><h2>Your turn</h2><span className="count">{turn.length}</span></div><div className="action-list">{turn.slice(0,3).map(x=><button key={x.id} type="button" className="action-row" onClick={()=>open(x.id)}><span className="grow"><b>{x.title}</b><small>{NEXT[x.status].replace(/^\w+: /,'')}</small></span><span aria-hidden="true">›</span></button>)}</div></section>}
   <h2>All clips</h2>
-  <div className="pills" role="group" aria-label="Filter clips">{[['','All'],[2,'Editing'],[3,'For review'],[5,'Approved'],[7,'Published']].map(([k,t])=><button key={t} type="button" aria-pressed={tab===k} className={tab===k?'on':''} onClick={()=>setTab(k)}>{t} {k===''?scoped.length:scoped.filter(x=>x.status===k).length}</button>)}</div>
-  {list((tab===''?scoped:scoped.filter(x=>x.status===tab)).sort((a,b)=>rank(a)-rank(b)),tab===''&&!scoped.length?'No clips yet.':tab==='7'?'Nothing published yet.':'No clips in this stage.')}
+  <div className="pills" role="group" aria-label="Filter clips">{[['','All'],[2,'Editing'],[3,'For review'],[5,'Approved'],[7,'Published']].map(([k,t])=><button key={t} type="button" aria-pressed={tab===k} className={tab===k?'on':''} onClick={()=>setTab(k)}>{t} {k===''?scoped.length:counts[k]}</button>)}</div>
+  {items.length?<ClipList items={items} team={team} onOpen={open}/>:<p className="empty">{tab===''&&!scoped.length?'No clips yet.':tab==='7'?'Nothing published yet.':'No clips in this stage.'}</p>}
   {(selected||owner)&&<><h2>{selected?selected.name:'Campaigns'}</h2><Campaign campaigns={campaigns} value={camp} clips={scoped} owner={owner} late={late} save={d=>run(sb.from('campaigns').upsert(d).select())}/></>}
   {selected&&<Suspense fallback={null}>
    <Files key={camp+'docs'} title="Rules and requirements" folder={`${user.team_id}/campaigns/${camp}`} accept=".pdf,.txt,.md,image/*" add={owner} owner={owner} hint="Briefs, brand guides and rules the AI checks clips against." empty="No briefs or rules uploaded yet."/>
    <Files key={camp+'ref'} title="Reference videos" folder={`${user.team_id}/campaigns/${camp}/reference-videos`} accept="video/*" add={owner} owner={owner} maxFiles={2} maxMb={25} hint="Examples of the quality standard you expect. The AI compares clips against them, not just the written rules." empty="No reference videos yet."/>
   </Suspense>}</>}
  else if(view==='clips'){
-  const found=mine.filter(x=>(x.title+' '+(x.creator||'')).toLowerCase().includes(q.trim().toLowerCase()));
-  const empty=q.trim()
-   ?<span>No clips match “{q.trim()}”. <button type="button" className="link-btn inline" onClick={()=>setQ('')}>Clear search</button></span>
+  const shown=deferredQ.trim();
+  const empty=shown
+   ?<span>No clips match “{shown}”. <button type="button" className="link-btn inline" onClick={()=>setQ('')}>Clear search</button></span>
    :owner?'No clips yet. Use “+ New clip” to add your first one.':'No clips assigned to you yet.';
   page=<>
    <header className="page-head"><h1 className="grow">Clips</h1>{owner&&<button type="button" className="pri" aria-expanded={newOpen} aria-controls="new-clip-form" onClick={()=>setNewOpen(v=>!v)}>{newOpen?'Close':'+ New clip'}</button>}</header>
@@ -167,7 +197,7 @@ export default function App(){
     <div className="row form-actions"><button type="submit" className="pri">Add clip</button><button type="button" onClick={()=>setNewOpen(false)}>Cancel</button></div>
    </form>}
    <input type="search" className="search-input" placeholder="Search by title or creator" aria-label="Search clips" value={q} onChange={e=>setQ(e.target.value)} onKeyDown={e=>{if(e.key==='Escape')setQ('')}}/>
-   {list(found,empty)}
+   {found.length?<ClipList items={found} team={team} onOpen={open}/>:empty}
   </>;
  }
  else if(view==='clip'&&c){
@@ -204,7 +234,7 @@ export default function App(){
  else if(view==='calendar'){
   const y=month.getFullYear(),m=month.getMonth(),now=day?new Date(day+'T00:00'):new Date();
   const changeMonth=n=>{setMonth(new Date(y,m+n,1));setDay('')};
-  const overdue=mine.filter(late),planned=mine.filter(x=>x.status<7&&!late(x)&&(x.pub||x.status>4)),published=mine.filter(x=>x.status===7),dayClips=day?mine.filter(x=>x.pub===day):[];
+  const {overdue,planned,published,pubDates}=calData;
   const row=x=><div className="cal-item" key={x.id}>
    <button type="button" className="cal-main" onClick={()=>open(x.id)}><span className="row clip-top"><b className="grow">{x.title}</b>{late(x)&&<span className="tag tag-bad">Overdue</span>}</span><span className="mut cal-meta">{S[x.status]} · {x.creator||'No creator'}{x.pub?' · Publishes '+x.pub:''}</span></button>
    {owner&&<label className="date-edit"><span>Publish date</span><input type="date" value={x.pub||''} onChange={e=>patch(x,x.version,{pub:e.target.value})}/></label>}
@@ -213,7 +243,7 @@ export default function App(){
   page=<><h1 className="cal-title">{now.toLocaleDateString('en',{weekday:'long',month:'long',day:'numeric'})}</h1>
   <div className="cal-toolbar"><button type="button" className="icon-btn" aria-label="Previous month" onClick={()=>changeMonth(-1)}>‹</button><b className="grow">{month.toLocaleString('en',{month:'long',year:'numeric'})}</b><button type="button" className="icon-btn" aria-label="Next month" onClick={()=>changeMonth(1)}>›</button></div>
   <div className="cal-week" aria-hidden="true">{['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(d=><span key={d}>{d}</span>)}</div>
-  <div className="cal">{[...Array(new Date(y,m,1).getDay())].map((_,i)=><span key={'b'+i}/>)}{[...Array(new Date(y,m+1,0).getDate())].map((_,i)=>{const d=iso(new Date(y,m,i+1)),has=mine.some(x=>x.pub===d);return <button type="button" key={d} className={d===day?'sel':''} aria-pressed={d===day} aria-label={new Date(y,m,i+1).toLocaleDateString('en',{weekday:'long',month:'long',day:'numeric'})+(has?', has clips':'')} onClick={()=>setDay(day===d?'':d)}><span>{i+1}</span>{has?<i className="dot" aria-hidden="true"/>:<span className="dot" aria-hidden="true"/>}</button>})}</div>
+  <div className="cal">{[...Array(new Date(y,m,1).getDay())].map((_,i)=><span key={'b'+i}/>)}{[...Array(new Date(y,m+1,0).getDate())].map((_,i)=>{const d=iso(new Date(y,m,i+1)),has=pubDates.has(d);return <button type="button" key={d} className={d===day?'sel':''} aria-pressed={d===day} aria-label={new Date(y,m,i+1).toLocaleDateString('en',{weekday:'long',month:'long',day:'numeric'})+(has?', has clips':'')} onClick={()=>setDay(day===d?'':d)}><span>{i+1}</span>{has?<i className="dot" aria-hidden="true"/>:<span className="dot" aria-hidden="true"/>}</button>})}</div>
   {day?(dayClips.length?<><h2>Clips <span className="count">{dayClips.length}</span></h2><div className="cal-list">{dayClips.map(row)}</div></>:<p className="empty">Nothing planned for this day.</p>)
    :(overdue.length||planned.length||published.length?<>{sec('Overdue',overdue)}{sec('Planned',planned)}{sec('Published',published)}</>:<p className="empty">No clips yet. Add a clip to see it on the calendar.</p>)}</>}
  else if(view==='team')page=<>

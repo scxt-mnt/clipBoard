@@ -13,7 +13,7 @@ const ITEMS=Object.values(CHECK).flat();
 const OWNER_ITEMS=['Fixed headline created','Captions/subtitles created','Caption sync checked','Text placement checked','Final video approved','Published URL added'];
 // Decisions a person must make; the AI never ticks these.
 const HUMAN_ITEMS=['Final video approved','Published URL added'];
-const MAX_REFS=2,MAX_REF_BYTES=25*1024*1024,MAX_DOC_BYTES=4*1024*1024;
+const MAX_REFS=2,MAX_REF_BYTES=25*1024*1024,MAX_DOC_BYTES=4*1024*1024,MAX_MAIN_BYTES=150*1024*1024;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
 function parseJson(text){
@@ -42,21 +42,21 @@ export default async function handler(req,res){
    try{
     const payload=JSON.parse(Buffer.from(auth.replace(/^Bearer\s+/i,'').split('.')[1]||'','base64url').toString()||'{}');
     if(!payload.sub)return false;
-    const p=await fetch(`${url}/rest/v1/profiles?id=eq.${payload.sub}&select=role`,{headers:h});
+    const p=await fetch(`${url}/rest/v1/profiles?id=eq.${payload.sub}&select=role`,{headers:h,signal:AbortSignal.timeout(8000)});
     return p.ok&&(await p.json())[0]?.role==='owner';
    }catch{return false}
   })();
-  const r=await fetch(`${url}/rest/v1/clips?id=eq.${clip}&select=*,campaigns(*)`,{headers:h}),c=r.ok&&(await r.json())[0];
+  const r=await fetch(`${url}/rest/v1/clips?id=eq.${clip}&select=*,campaigns(*)`,{headers:h,signal:AbortSignal.timeout(8000)}),c=r.ok&&(await r.json())[0];
   if(!c)return fail(403,'You cannot review this clip.');
   const team=path.split('/')[0],campaignId=c.campaign_id;
-  const get=p=>fetch(`${url}/storage/v1/object/authenticated/files/${p.split('/').map(encodeURIComponent).join('/')}`,{headers:h});
+  const get=p=>fetch(`${url}/storage/v1/object/authenticated/files/${p.split('/').map(encodeURIComponent).join('/')}`,{headers:h,signal:AbortSignal.timeout(30000)});
 
   async function uploadVideo(data,mime,polls){
-   const start=await fetch(G+'/upload/v1beta/files',{method:'POST',headers:{...k,'X-Goog-Upload-Protocol':'resumable','X-Goog-Upload-Command':'start','X-Goog-Upload-Header-Content-Length':String(data.length),'X-Goog-Upload-Header-Content-Type':mime,'Content-Type':'application/json'},body:'{"file":{}}'});
+   const start=await fetch(G+'/upload/v1beta/files',{method:'POST',headers:{...k,'X-Goog-Upload-Protocol':'resumable','X-Goog-Upload-Command':'start','X-Goog-Upload-Header-Content-Length':String(data.length),'X-Goog-Upload-Header-Content-Type':mime,'Content-Type':'application/json'},body:'{"file":{}}',signal:AbortSignal.timeout(20000)});
    const u=start.headers.get('x-goog-upload-url');if(!u)throw new Error('Gemini upload did not start.');
-   const up=await fetch(u,{method:'POST',headers:{'X-Goog-Upload-Offset':'0','X-Goog-Upload-Command':'upload, finalize'},body:data});
+   const up=await fetch(u,{method:'POST',headers:{'X-Goog-Upload-Offset':'0','X-Goog-Upload-Command':'upload, finalize'},body:data,signal:AbortSignal.timeout(30000)});
    let {file}=await up.json();if(!file?.name)throw new Error('Gemini upload failed.');created.push(file.name);
-   for(let i=0;i<polls&&file.state==='PROCESSING';i++){await sleep(1000);file=await(await fetch(`${G}/v1beta/${file.name}`,{headers:k})).json()}
+   for(let i=0;i<polls&&file.state==='PROCESSING';i++){await sleep(1000);file=await(await fetch(`${G}/v1beta/${file.name}`,{headers:k,signal:AbortSignal.timeout(10000)})).json()}
    if(file.state!=='ACTIVE')throw new Error('Video is still processing.');
    return file;
   }
@@ -65,7 +65,10 @@ export default async function handler(req,res){
   const mainP=(async()=>{
    const v=await get(path);
    if(!v.ok)return null;
-   return {type:v.headers.get('content-type')||'video/mp4',bytes:Buffer.from(await v.arrayBuffer())};
+   if(+(v.headers.get('content-length')||0)>MAX_MAIN_BYTES)return {tooBig:true};
+   const bytes=Buffer.from(await v.arrayBuffer());
+   if(bytes.length>MAX_MAIN_BYTES)return {tooBig:true};
+   return {type:v.headers.get('content-type')||'video/mp4',bytes};
   })();
 
   // Campaign reference videos: the quality standard, not just written rules. Strict limits keep the review fast.
@@ -74,7 +77,7 @@ export default async function handler(req,res){
    const refs=[];let refNote='';
    if(campaignId){
     const folder=`${team}/campaigns/${campaignId}/reference-videos`;
-    const l=await fetch(url+'/storage/v1/object/list/files',{method:'POST',headers:json,body:JSON.stringify({prefix:folder,limit:20})}).catch(()=>null);
+    const l=await fetch(url+'/storage/v1/object/list/files',{method:'POST',headers:json,body:JSON.stringify({prefix:folder,limit:20}),signal:AbortSignal.timeout(8000)}).catch(()=>null);
     const list=l&&l.ok?await l.json().catch(()=>[]):[];
     const candidates=(Array.isArray(list)?list:[]).filter(f=>f?.name&&!f.name.startsWith('.')).sort((a,b)=>String(b.name).localeCompare(String(a.name)));
     for(const f of candidates.slice(0,MAX_REFS+2)){
@@ -96,7 +99,7 @@ export default async function handler(req,res){
   const docsP=(async()=>{
    if(!campaignId)return [];
    const folder=`${team}/campaigns/${campaignId}`;
-   const l=await fetch(url+'/storage/v1/object/list/files',{method:'POST',headers:json,body:JSON.stringify({prefix:folder,limit:5})});
+   const l=await fetch(url+'/storage/v1/object/list/files',{method:'POST',headers:json,body:JSON.stringify({prefix:folder,limit:5}),signal:AbortSignal.timeout(8000)});
    const list=l.ok?await l.json():[];
    const fetched=await Promise.all((Array.isArray(list)?list:[]).filter(f=>f?.id&&f.name).map(async f=>{
     const d=await get(`${folder}/${f.name}`),t=d.headers.get('content-type')||'';
@@ -108,6 +111,7 @@ export default async function handler(req,res){
 
   const [main,{refs,refNote},docParts]=await Promise.all([mainP,refsP,docsP]);
   if(!main)return fail(404,'Video not found.');
+  if(main.tooBig)return fail(413,'This video is over 150 MB. Compress it or upload a shorter clip, then try again.');
   const {bytes,type}=main,isOwner=await roleP;
 
   const [mainFile,refResults]=await Promise.all([
@@ -136,7 +140,7 @@ Return JSON only:
   const schema={type:'OBJECT',properties:{verdict:{type:'STRING'},review:{type:'STRING'},checklist:{type:'ARRAY',items:{type:'OBJECT',properties:{item:{type:'STRING'},done:{type:'BOOLEAN'},evidence:{type:'STRING'}},required:['item','done'],propertyOrdering:['item','done','evidence']}}},required:['verdict','review','checklist'],propertyOrdering:['verdict','review','checklist']};
   const generate=async cfg=>{
    for(const model of ['gemini-3.5-flash-lite','gemini-3.6-flash']){
-    const a=await fetch(`${G}/v1beta/models/${model}:generateContent`,{method:'POST',headers:{...k,'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts}],...cfg})});
+    const a=await fetch(`${G}/v1beta/models/${model}:generateContent`,{method:'POST',headers:{...k,'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts}],...cfg}),signal:AbortSignal.timeout(20000)});
     if(a.ok){const t=(await a.json()).candidates?.[0]?.content?.parts?.map(p=>p.text||'').join('')||'';if(t)return t}
     else console.error(model,a.status);
    }
@@ -167,12 +171,12 @@ Return JSON only:
   let ticked=[];
   if(done.length){
    const rows=done.map(item=>({clip_id:clip,item,done:true}));
-   const cr=await fetch(`${url}/rest/v1/checks?on_conflict=clip_id,item`,{method:'POST',headers:{...json,Prefer:'resolution=merge-duplicates,return=representation'},body:JSON.stringify(rows)});
+   const cr=await fetch(`${url}/rest/v1/checks?on_conflict=clip_id,item`,{method:'POST',headers:{...json,Prefer:'resolution=merge-duplicates,return=representation'},body:JSON.stringify(rows),signal:AbortSignal.timeout(8000)});
    if(cr.ok){const got=await cr.json().catch(()=>null);ticked=Array.isArray(got)?got.map(x=>x?.item).filter(x=>typeof x==='string'):rows.map(x=>x.item)}
    else console.error('review checks',cr.status);
   }
   const body=[verdict&&'Verdict: '+verdict,review,ticked.length&&'Checklist ticked automatically: '+ticked.join(', ')].filter(Boolean).join('\n')||text;
-  const s=await fetch(url+'/rest/v1/comments',{method:'POST',headers:json,body:JSON.stringify({clip_id:clip,text:'AI review:\n'+body})});
+  const s=await fetch(url+'/rest/v1/comments',{method:'POST',headers:json,body:JSON.stringify({clip_id:clip,text:'AI review:\n'+body}),signal:AbortSignal.timeout(8000)});
   if(!s.ok){await cleanP;return fail(500,ticked.length?'Review finished and the checklist was updated, but the feedback comment could not be saved. Try again.':'Review finished but could not be saved.')}
   await cleanP;
   res.json({ok:true,checked:ticked,references:refOK.length});

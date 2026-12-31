@@ -1,6 +1,6 @@
 // Vercel function: keys stay on the server. Tries each model until one answers.
 export const config={maxDuration:20};
-const P=[['https://generativelanguage.googleapis.com/v1beta/openai/chat/completions','GEMINI_API_KEY',['gemini-3.5-flash-lite','gemini-3.1-flash-lite']],
+export const P=[['https://generativelanguage.googleapis.com/v1beta/openai/chat/completions','GEMINI_API_KEY',['gemini-3.5-flash-lite','gemini-3.1-flash-lite']],
 ['https://api.groq.com/openai/v1/chat/completions','GROQ_API_KEY',['openai/gpt-oss-120b','openai/gpt-oss-20b']]];
 export default async function handler(req,res){
  if(req.method!=='POST')return res.status(405).end();
@@ -10,7 +10,7 @@ export default async function handler(req,res){
   if(!url||!anon)return fail(503,'The assistant is not configured yet.');
   const headers={apikey:anon,Authorization:req.headers.authorization||''};
   // One request: the database rejects bad tokens, and returns a row only to team members.
-  let m;try{m=await fetch(url+'/rest/v1/profiles?select=id&limit=1',{headers})}
+  let m;try{m=await fetch(url+'/rest/v1/profiles?select=id&limit=1',{headers,signal:AbortSignal.timeout(5000)})}
   catch(e){console.error('chat auth',e?.name||'error');return fail(503,'Could not verify your session. Try again.')}
   if(!m.ok)return fail(401,'Sign in again.');
   if(!(await m.json()).length)return fail(403,'Team members only.');

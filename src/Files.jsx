@@ -1,10 +1,11 @@
 import {useEffect,useRef,useState} from 'react';
 import {sb} from './supabase';
+import {postJson} from './api';
 export default function Files({folder,title,hint,empty='No files yet.',accept,add,owner,clip,onDone,onReviewed,maxFiles,maxMb}){
  const [files,setFiles]=useState([]),[note,setNote]=useState(''),[busy,setBusy]=useState(false),[sure,setSure]=useState('');
- const alive=useRef(true);
+ const alive=useRef(true),reviewCtl=useRef(null);
  const box=()=>sb.storage.from('files');
- useEffect(()=>{alive.current=true;return()=>{alive.current=false}},[]);
+ useEffect(()=>{alive.current=true;return()=>{alive.current=false;reviewCtl.current?.abort()}},[]);
  const load=async()=>{
   try{const {data,error}=await box().list(folder,{sortBy:{column:'created_at',order:'desc'}});if(!alive.current)return;if(error)setNote(error.message);else setFiles(data||[])}
   catch(e){if(alive.current)setNote('Could not load files: '+(e?.message||'try again.'))}
@@ -12,16 +13,14 @@ export default function Files({folder,title,hint,empty='No files yet.',accept,ad
  useEffect(()=>{load()},[folder]);
  async function review(path){
   setBusy(true);setNote('AI is reviewing the video. This can take a minute…');
+  const ctl=new AbortController();reviewCtl.current=ctl;
   try{
-   const {data}=await sb.auth.getSession(),token=data?.session?.access_token;if(!token)throw new Error('Sign in again.');
-   const r=await fetch('/api/review',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({clip,path})});
-   const j=await r.json().catch(()=>({error:'The review timed out or is not deployed.'}));
-   if(!r.ok)throw new Error(j.error||'Review failed.');
+   const j=await postJson('/api/review',{clip,path},{timeout:90000,timeoutMessage:'The review took too long. Try again.',signal:ctl.signal});
    const n=j.checked?.length||0;if(!alive.current)return;
    setNote('Review added under Feedback.'+(n?` ${n} checklist item${n===1?'':'s'} ticked automatically.`:''));
    onDone?.();onReviewed?.({checked:n});
-  }catch(e){if(alive.current)setNote(e instanceof TypeError?'Could not reach the reviewer.':(e?.message||'Could not reach the reviewer.'))}
-  finally{if(alive.current)setBusy(false)}
+  }catch(e){if(alive.current)setNote(e?.message||'Could not reach the reviewer.')}
+  finally{if(reviewCtl.current===ctl)reviewCtl.current=null;if(alive.current)setBusy(false)}
  }
  async function upload(e){
   const f=e.target.files[0];e.target.value='';if(!f)return;
